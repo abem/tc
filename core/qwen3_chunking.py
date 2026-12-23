@@ -13,7 +13,7 @@ from typing import Any, Callable, List, Optional, Tuple, TYPE_CHECKING
 
 from core.nemotron_engine import find_silence_boundary
 from core.progress import emit_progress
-from core.qwen3_text import format_time_ranges, is_sparse_text, strip_placeholders
+from core.qwen3_text import format_time_ranges, has_short_repeat, is_sparse_text, strip_placeholders
 
 if TYPE_CHECKING:
     import numpy as np
@@ -194,6 +194,16 @@ class Qwen3ChunkingMixin:
         r = results[0]
         text = r.text.strip()
         is_repeated, position = self._detect_repetition(text) if text else (False, None)
+        if (
+            not is_repeated
+            and allow_split
+            and len(chunk_audio) >= self._MIN_SPLIT_DURATION_SEC * sr
+            and has_short_repeat(text)
+        ):
+            # 短い繰り返しは自然な発話のことも多いが、長音声では従来から分割して処理し直して
+            # おり、出力を変えないため継続する(tc-ops #547 の基準音声が該当)。ループではない
+            # ので、分割に失敗しても削らないよう、切り詰め位置は末尾にする。
+            is_repeated, position = True, len(text)
         if not is_repeated:
             self._note_if_sparse(text, chunk_audio, sr, offset_sec, sparse_ranges)
             return text, False, r.language

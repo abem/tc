@@ -14,6 +14,7 @@ __all__ = [
     "strip_placeholders",
     "match_fragments_to_alignment",
     "detect_repetition",
+    "has_short_repeat",
     "is_sparse_text",
     "format_time_ranges",
     "format_text_with_breaks",
@@ -151,6 +152,15 @@ def detect_repetition(text: str, max_cycle: int = 40, min_repeats: int = 3) -> T
         if position is not None:
             positions.append(position)
     return (True, min(positions)) if positions else (False, None)
+
+
+def has_short_repeat(text: str, max_cycle: int = 40, min_repeats: int = 3) -> bool:
+    """長さを問わず、同じ文節列が min_repeats 回以上続く箇所があるか。
+
+    「はい、はい、はい、」のような自然な発話も該当するため、本文の削除には使わない。
+    """
+    fragments = _split_fragments(text, _FRAGMENT_BOUNDARY)
+    return _find_repetition(fragments, max_cycle, min_repeats, 0) is not None
 
 
 # ほぼ空とみなす基準。日本語の会話は 1 分あたり 150〜300 文字程度のため、6 文字/分を下回る

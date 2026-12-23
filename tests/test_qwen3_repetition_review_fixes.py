@@ -120,3 +120,26 @@ class TestPlaceholderTimestamps:
         assert [t.strip() for t in seen] == [SPEECH]
         assert result.metadata["timestamps_included"] is True
         assert "反復検出のため破棄" in result.text
+
+
+class TestShortRepeatInLongAudio:
+    """300秒超の音声では、短い繰り返しも従来どおり分割のきっかけにする。ただし本文は削らない。"""
+
+    TEXT = SPEECH + "。はい、はい、はい、わかりました。"
+
+    def test_is_split_as_before(self):
+        engine = _engine([self.TEXT, "前半。" + SPEECH, "後半。" + SPEECH])
+        result = _transcribe(engine, 300.5)
+        assert engine._model.transcribe.call_count == 3
+        assert "前半。" in result.text and "後半。" in result.text
+
+    def test_halves_with_the_same_repeat_keep_their_text(self):
+        result = _transcribe(_engine([self.TEXT, self.TEXT, self.TEXT]), 300.5)
+        assert result.text.count("わかりました。") == 2
+
+    def test_text_is_kept_when_split_fails(self):
+        engine = _engine([])
+        engine._model.transcribe.side_effect = [_result(self.TEXT), RuntimeError("OOM")]
+        result = _transcribe(engine, 300.5)
+        assert "わかりました。" in result.text and SPEECH in result.text
+        assert result.metadata["failed_chunks"] == 0

@@ -157,6 +157,20 @@ class TestSaveFormat:
         assert cli.saved_text() == "最初の文。\n次の文。"
 
 
+class TestSparseRangesWarning:
+    def test_both_clis_print_the_time_range(self, cli, tmp_path, monkeypatch, capsys):
+        printed = []
+        monkeypatch.setattr(transcribe.console, "print", lambda *a, **k: printed.extend(map(str, a)))
+        FakeTranscriber.result = _result(False)
+        FakeTranscriber.result.metadata["sparse_ranges"] = [(0.0, 300.0), (300.0, 600.0)]
+        cli.resolution = _make_resolution(tmp_path, "local")
+
+        cli.run()
+
+        out = capsys.readouterr().out + "\n".join(printed)
+        assert "ほぼ空の区間があります(無音または取りこぼし): 0:00:00〜0:10:00" in out
+
+
 class TestTempFileCleanup:
     def test_gdrive_download_is_removed_after_success(self, cli, tmp_path):
         cli.resolution = _make_resolution(tmp_path, "gdrive")

@@ -28,6 +28,7 @@ from core.config import UnifiedConfig, TranscriptionConfig
 from core.logging import setup_logging
 from core.paths import OUTPUT_DIR
 from core.progress import throttled
+from core.qwen3_text import format_time_ranges
 from core.transcription_interface import UnifiedTranscriber
 from core.utils import load_context_hints, safe_console_text
 from handlers.youtube import YtDlpNotFoundError
@@ -176,10 +177,15 @@ class TranscribeLoader:
         if failed:
             console.print(f"⚠️  警告: {failed}個のチャンクが失敗し、該当区間に[チャンクN失敗]プレースホルダが挿入されました")
 
-        # 反復ループ検出があれば警告表示(該当区間は再試行後も反復のため破棄)
+        # 反復ループ検出があれば警告表示
         repeated = (result.metadata or {}).get("repeated_chunks", 0)
         if repeated:
-            console.print(f"⚠️  警告: {repeated}個のチャンクで反復ループを検出しました(再試行後に解消しなかった区間は[チャンクN反復検出のため破棄]プレースホルダが挿入されています)")
+            console.print(f"⚠️  警告: {repeated}個のチャンクで反復ループを検出しました(回復できなかった部分は、削除または[チャンクN反復検出のため破棄]に置き換えています)")
+
+        # 無音か取りこぼしかは判別できないため、確認を促す(tc-ops #2355)
+        sparse_ranges = (result.metadata or {}).get("sparse_ranges")
+        if sparse_ranges:
+            console.print(f"⚠️  警告: 文字起こしがほぼ空の区間があります(無音または取りこぼし): {format_time_ranges(sparse_ranges)}")
 
         # 結果保存・アップロード・履歴記録・一時ファイル削除
         self.save_results(result, resolution, settings, folder_id=folder_id)

@@ -446,6 +446,15 @@ class TestTranscribeAudioResultHandling:
         assert "警告: 3個のチャンクで反復ループを検出しました" in out
         assert "チャンクが失敗し" not in out
 
+    def test_sparse_ranges_warning_shows_time_range(self, tc_module, fake_transcriber, capsys):
+        fake_transcriber.result = _make_result(metadata={"sparse_ranges": [(0.0, 300.0), (300.0, 600.0)]})
+
+        tc_module.transcribe_audio("a.wav", {})
+
+        out = "".join(capsys.readouterr().out.split())
+        assert "ほぼ空の区間があります" in out
+        assert "0:00:00〜0:10:00" in out
+
     def test_both_warnings_are_printed_failed_first(self, tc_module, fake_transcriber, capsys):
         fake_transcriber.result = _make_result(metadata={"failed_chunks": 1, "repeated_chunks": 1})
 

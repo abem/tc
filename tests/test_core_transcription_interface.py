@@ -84,8 +84,12 @@ class TestDetectRepetition:
         assert Qwen3ASREngine._detect_repetition("") == (False, None)
 
 
-class TestChunkRetryFallback:
-    """(b) チャンクループの再試行/フォールバック制御が動作することの検証。"""
+class TestChunkRepetitionFallback:
+    """(b) チャンクループの反復時フォールバック制御が動作することの検証。
+
+    同じ条件での再試行は廃止した(tc-ops #2355): 生成は決定論的(do_sample=false)で、
+    本番ログの再試行29回は1回も成功していない。
+    """
 
     def _run_with_transcribe_side_effect(self, side_effect):
         engine = _make_engine()
@@ -97,32 +101,13 @@ class TestChunkRetryFallback:
         fake_audio = np.zeros(engine.CHUNK_THRESHOLD_SEC * sr, dtype=np.float32)
 
         with patch("librosa.load", return_value=(fake_audio, sr)):
-            text, lang, failed_chunks, repeated_chunks, align_items = engine._transcribe_long_audio(
+            text, lang, failed_chunks, repeated_chunks, align_items, _ = engine._transcribe_long_audio(
                 "dummy.wav", duration=engine.CHUNK_THRESHOLD_SEC, language="Japanese", context=""
             )
         return engine, text, lang, failed_chunks, repeated_chunks
 
-    def test_retry_recovers_from_repetition(self):
-        """1回目が反復、再試行で正常化するケース: 再試行結果が採用される。"""
-        incident_text = FIXTURE_PATH.read_text(encoding="utf-8")
-        clean_text = "これはテストの正常な文章です。"
-
-        first = SimpleNamespace(text=incident_text, language="Japanese")
-        retry = SimpleNamespace(text=clean_text, language="Japanese")
-
-        engine, text, lang, failed_chunks, repeated_chunks = self._run_with_transcribe_side_effect(
-            [[first], [retry]]
-        )
-
-        assert engine._model.transcribe.call_count == 2
-        assert repeated_chunks == 1
-        assert failed_chunks == 0
-        assert clean_text in text
-        # 反復テキストの一部(検知対象になった箇所)は破棄され残らないこと
-        assert "アジェンツ" not in text
-
-    def test_retry_still_repetitive_falls_back_to_silence_split(self):
-        """1回目・再試行とも反復するが、無音分割(d、tc-ops #547是正・采指示)後の
+    def test_repetition_falls_back_to_silence_split_without_retry(self):
+        """1回目が反復したら同じ条件で再試行せず、無音分割(d、tc-ops #547是正・采指示)後の
         前半/後半はそれぞれ正常に書き起こせるケース: チャンク全体を破棄せず、
         分割後の内容を保持できることを確認。"""
         incident_text = FIXTURE_PATH.read_text(encoding="utf-8")
@@ -130,40 +115,39 @@ class TestChunkRetryFallback:
         right_clean = "後半の正常な発話です。"
 
         first = SimpleNamespace(text=incident_text, language="Japanese")
-        retry = SimpleNamespace(text=incident_text, language="Japanese")
         left = SimpleNamespace(text=left_clean, language="Japanese")
         right = SimpleNamespace(text=right_clean, language="Japanese")
 
         engine, text, lang, failed_chunks, repeated_chunks = self._run_with_transcribe_side_effect(
-            [[first], [retry], [left], [right]]
+            [[first], [left], [right]]
         )
 
-        assert engine._model.transcribe.call_count == 4
+        assert engine._model.transcribe.call_count == 3
         assert repeated_chunks == 1
         assert left_clean in text
         assert right_clean in text
         assert "アジェンツ" not in text
         assert "[チャンク1反復検出のため破棄]" not in text
 
-    def test_retry_and_both_split_halves_still_repetitive_inserts_placeholders(self):
-        """1回目・再試行、および無音分割(d)後の前半/後半すべてが反復から
+    def test_both_split_halves_still_repetitive_inserts_placeholders(self):
+        """1回目、および無音分割(d)後の前半/後半すべてが反復から
         回復できない最悪ケース: 旧実装のようにチャンク全体を無条件で破棄する
         のではなく、回復できなかった半分ごとにプレースホルダが挿入されること
         (反復テキストがそのまま結果に残らないという既存不変条件は維持)。"""
         looped = "とても良いです。" * 5
-        side_effect = [[SimpleNamespace(text=looped, language="Japanese")]] * 6
+        side_effect = [[SimpleNamespace(text=looped, language="Japanese")]] * 3
 
         engine, text, lang, failed_chunks, repeated_chunks = self._run_with_transcribe_side_effect(
             side_effect
         )
 
-        assert engine._model.transcribe.call_count == 6
+        assert engine._model.transcribe.call_count == 3
         assert repeated_chunks == 1
         assert "反復検出のため破棄" in text
         assert "とても良いです" not in text
 
-    def test_no_repetition_no_retry(self):
-        """反復が無い正常系では再試行が起きず、transcribe()が1回だけ呼ばれること。"""
+    def test_no_repetition_single_call(self):
+        """反復が無い正常系ではtranscribe()が1回だけ呼ばれること。"""
         clean_text = "これはテストの正常な文章です。"
         first = SimpleNamespace(text=clean_text, language="Japanese")
 
@@ -198,7 +182,6 @@ class TestPartialRepetitionRemovalAndSplitFallback:
         incident_text = FIXTURE_PATH.read_text(encoding="utf-8")
         engine = self._make_engine_with_side_effect([
             [SimpleNamespace(text=incident_text, language="Japanese")],
-            [SimpleNamespace(text=incident_text, language="Japanese")],
         ])
         sr = 16000
         assert engine._MIN_SPLIT_DURATION_SEC > 10.0  # 前提: 10秒チャンクは分割最小長未満
@@ -208,7 +191,7 @@ class TestPartialRepetitionRemovalAndSplitFallback:
             chunk_audio, sr, context="", language="Japanese", chunk_label="1", total_chunks=1,
         )
 
-        assert engine._model.transcribe.call_count == 2  # 分割呼び出しは発生しない
+        assert engine._model.transcribe.call_count == 1  # 分割呼び出しは発生しない
         assert was_repeated is True
         assert text.strip() != ""
         assert "アジェンツ" not in text
@@ -220,7 +203,6 @@ class TestPartialRepetitionRemovalAndSplitFallback:
         looped = "とても良いです。" * 5
         engine = self._make_engine_with_side_effect([
             [SimpleNamespace(text=looped, language="Japanese")],
-            [SimpleNamespace(text=looped, language="Japanese")],
         ])
         sr = 16000
         chunk_audio = np.zeros(int(sr * 10), dtype=np.float32)
@@ -229,7 +211,7 @@ class TestPartialRepetitionRemovalAndSplitFallback:
             chunk_audio, sr, context="", language="Japanese", chunk_label="1", total_chunks=1,
         )
 
-        assert engine._model.transcribe.call_count == 2
+        assert engine._model.transcribe.call_count == 1
         assert was_repeated is True
         assert text == "\n[チャンク1反復検出のため破棄]\n"
 
@@ -241,9 +223,7 @@ class TestPartialRepetitionRemovalAndSplitFallback:
         right_clean = "後半は正常です。"
         engine = self._make_engine_with_side_effect([
             [SimpleNamespace(text=incident_text, language="Japanese")],  # top first
-            [SimpleNamespace(text=incident_text, language="Japanese")],  # top retry
             [SimpleNamespace(text=incident_text, language="Japanese")],  # left first (still repeats)
-            [SimpleNamespace(text=incident_text, language="Japanese")],  # left retry (still repeats)
             [SimpleNamespace(text=right_clean, language="Japanese")],     # right first (clean)
         ])
         sr = 16000
@@ -253,7 +233,7 @@ class TestPartialRepetitionRemovalAndSplitFallback:
             chunk_audio, sr, context="", language="Japanese", chunk_label="1", total_chunks=1,
         )
 
-        assert engine._model.transcribe.call_count == 5
+        assert engine._model.transcribe.call_count == 3
         assert was_repeated is True
         assert right_clean in text
         assert "アジェンツ" not in text
@@ -376,7 +356,7 @@ class TestChunkJoinWhitespace:
         fake_audio = np.zeros(2 * engine.CHUNK_THRESHOLD_SEC * sr, dtype=np.float32)
 
         with patch("librosa.load", return_value=(fake_audio, sr)):
-            text, lang, failed_chunks, repeated_chunks, align_items = engine._transcribe_long_audio(
+            text, lang, failed_chunks, repeated_chunks, align_items, _ = engine._transcribe_long_audio(
                 "dummy.wav", duration=2 * engine.CHUNK_THRESHOLD_SEC, language="English", context=""
             )
         return text
@@ -408,7 +388,7 @@ class TestChunkJoinWhitespace:
         fake_audio = np.zeros(2 * engine.CHUNK_THRESHOLD_SEC * sr, dtype=np.float32)
 
         with patch("librosa.load", return_value=(fake_audio, sr)):
-            text, lang, failed_chunks, repeated_chunks, align_items = engine._transcribe_long_audio(
+            text, lang, failed_chunks, repeated_chunks, align_items, _ = engine._transcribe_long_audio(
                 "dummy.wav", duration=2 * engine.CHUNK_THRESHOLD_SEC, language="Japanese", context=""
             )
 

@@ -6,12 +6,13 @@ streamlit.testing.v1.AppTestで実際のwebui.pyを描画する。ジョブキ�
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from streamlit.testing.v1 import AppTest
 
 from core.progress import ProgressMessage
-from core.webui_workflow import TranscriptionJobQueue, apply_progress
+from core.webui_workflow import QueueItemState, TranscriptionJobQueue, apply_progress
 
 WEBUI_PATH = Path(__file__).resolve().parents[1] / "webui.py"
 
@@ -76,3 +77,20 @@ def test_processing_item_shows_chunk_progress_bar():
     assert bars[0].proto.value == int(6 / 23 * 100)
     assert "6/23" in bars[0].proto.text
     assert "経過 5:0" in bars[0].proto.text
+
+
+def test_finished_item_warns_about_sparse_ranges():
+    queue = TranscriptionJobQueue()
+    item = queue.enqueue_pending("long.wav", {})
+    item.state = QueueItemState.DONE
+    item.finished_at = time.time()
+    item.output_file = "out.txt"
+    item.job = SimpleNamespace(result=SimpleNamespace(
+        text="本文", segments=[], metadata={"sparse_ranges": [(0.0, 300.0), (300.0, 600.0)]},
+    ))
+
+    at = _render(queue)
+
+    warnings = "\n".join(w.value for w in at.warning)
+    assert "ほぼ空の区間があります" in warnings
+    assert "0:00:00〜0:10:00" in warnings

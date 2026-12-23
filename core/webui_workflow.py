@@ -131,6 +131,10 @@ class QueueItem:
     progress_text: str = ""
 
 
+# 完了済み一覧に残す件数。超えた分は古いものから外す(結果は output/ と履歴にある)。
+MAX_FINISHED_ITEMS = 50
+
+
 class TranscriptionJobQueue:
     """複数の文字起こしジョブを逐次処理するためのキュー(WebUI用、tc-ops #440)。
 
@@ -192,6 +196,7 @@ class TranscriptionJobQueue:
             item.error_message = str(error)
             item.finished_at = time.time()
             item.state = QueueItemState.FAILED
+            self._trim_finished()
 
     @property
     def resolving(self) -> List[QueueItem]:
@@ -241,6 +246,7 @@ class TranscriptionJobQueue:
                     item.error_message = str(e)
                     item.finished_at = time.time()
                     item.state = QueueItemState.FAILED
+                    self._trim_finished()
                     continue
                 item.started_at = time.time()
                 item.progress, item.progress_text = None, ""
@@ -256,6 +262,7 @@ class TranscriptionJobQueue:
             item.gdrive_url = gdrive_url
             item.finished_at = time.time()
             item.state = QueueItemState.DONE
+            self._trim_finished()
 
     def mark_failed(self, item: QueueItem, *, error_message: str) -> None:
         """処理中項目を失敗(`FAILED`)へ遷移する。後続の`QUEUED`項目の起動は妨げない。"""
@@ -264,6 +271,20 @@ class TranscriptionJobQueue:
             item.error_message = error_message
             item.finished_at = time.time()
             item.state = QueueItemState.FAILED
+            self._trim_finished()
+
+    def _trim_finished(self) -> None:
+        """完了済みが上限を超えたら、古いものから外す。保存できず本文がメモリにしか無い項目は外さない。"""
+        removable = [
+            item for item in self.finished
+            if not (item.state == QueueItemState.FAILED and item.job is not None and item.job.result is not None)
+        ]
+        excess = len(self.finished) - MAX_FINISHED_ITEMS
+        if excess <= 0:
+            return
+        drop = {id(item) for item in sorted(removable, key=lambda i: i.finished_at or 0.0)[:excess]}
+        # 画面がロックなしで走査するので、要素を消さずにリストを差し替える
+        self.items = [item for item in self.items if id(item) not in drop]
 
 
 # WebUI のサービス(プロセス)で 1 本だけのキュー。ブラウザのセッションごとに持つと、タブを閉じた・

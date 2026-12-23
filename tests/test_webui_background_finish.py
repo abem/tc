@@ -1,5 +1,6 @@
 """画面の再描画に頼らず、保存・次のジョブの開始まで進むことの検証。"""
 
+from unittest.mock import MagicMock
 import threading
 import time
 from pathlib import Path
@@ -222,3 +223,22 @@ def test_warnings_and_unsaved_text_are_rendered():
     assert any("警告あり" in e.label for e in at.expander)
     assert any(w.value == "アップロードに失敗しました" for w in at.warning)
     assert any(t.value == "残った本文" for t in at.text_area)
+
+
+def test_finished_items_are_capped_but_unsaved_text_is_kept(monkeypatch):
+    from core import webui_workflow
+
+    monkeypatch.setattr(webui_workflow, "MAX_FINISHED_ITEMS", 2)
+    queue = webui_workflow.TranscriptionJobQueue()
+    unsaved = queue.enqueue("unsaved", None, {})
+    unsaved.job = MagicMock(result=MagicMock())
+    queue.mark_failed(unsaved, error_message="保存に失敗")
+    done = []
+    for n in range(3):
+        item = queue.enqueue(f"done{n}", None, {})
+        queue.mark_done(item, output_file=None, gdrive_url=None)
+        done.append(item)
+    waiting = queue.enqueue("waiting", None, {})
+
+    assert queue.finished == [unsaved, done[2]]
+    assert queue.queued == [waiting]

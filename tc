@@ -97,9 +97,9 @@ def transcribe_audio(audio_path: str, config: Dict[str, Any]) -> TranscriptionRe
 _format_mmss = format_mmss
 
 
-def save_result(result: TranscriptionResult, output_dir: str = "output") -> str:
+def save_result(result: TranscriptionResult, output_dir: Optional[str] = None) -> str:
     """文字起こし結果をテキストファイルに保存する(形式は core.cli_workflow.format_transcript_text、D4)。"""
-    return str(save_transcription_text(result, Path(output_dir)))
+    return str(save_transcription_text(result, Path(output_dir or OUTPUT_DIR)))
 
 
 def _cleanup(resolution) -> None:

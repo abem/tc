@@ -31,6 +31,7 @@ from core.cli_workflow import (
 )
 from core.config import TranscriptionConfig
 from core.logging import get_logger, setup_logging
+from core.paths import OUTPUT_DIR
 from core.progress import throttled
 from core.qwen3_text import format_time_ranges
 from core.transcription_interface import TranscriptionResult, UnifiedTranscriber
@@ -113,7 +114,9 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("input", nargs="?", help="YouTube URL・Google Drive URLまたはローカルファイルパス（省略時はconfig.yamlのURLを使用）")
-    parser.add_argument("--output-dir", default="output", help="出力ディレクトリ（デフォルト: output）")
+    parser.add_argument(
+        "--output-dir", default=str(OUTPUT_DIR), help="出力ディレクトリ（デフォルト: リポジトリ直下の output/）"
+    )
     parser.add_argument("--no-upload", action="store_true", help="Google Driveへのアップロードをスキップ")
     parser.add_argument("--model", help="使用するモデル（config.yamlの設定を上書き）")
     parser.add_argument("--language", help="言語コード（config.yamlの設定を上書き）")

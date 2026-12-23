@@ -208,7 +208,7 @@ class TestBuildParser:
         args = tc_module.build_parser().parse_args([])
 
         assert args.input is None
-        assert args.output_dir == "output"
+        assert args.output_dir == str(tc_module.OUTPUT_DIR)
         assert args.no_upload is False
         assert args.model is None
         assert args.language is None
@@ -678,10 +678,14 @@ class TestMainLocalFileFlow:
         # 保存ファイルは切り詰められない
         assert env.output_files()[0].read_text(encoding="utf-8") == "い" * 501
 
-    def test_default_output_dir_is_relative_output_under_cwd(self, env):
+    def test_default_output_dir_does_not_depend_on_cwd(self, env, tc_module, monkeypatch):
+        repo_output = env.tmp_path / "repo" / "output"
+        monkeypatch.setattr(tc_module, "OUTPUT_DIR", repo_output)
+
         env.run(str(env.audio))
 
-        assert len(list((env.tmp_path / "output").glob("*_transcription.txt"))) == 1
+        assert len(list(repo_output.glob("*_transcription.txt"))) == 1
+        assert not (env.tmp_path / "output").exists()
 
 
 class TestMainCliOverridesConfig:

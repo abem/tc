@@ -57,6 +57,7 @@ from core.webui_workflow import (
     estimate_remaining,
     format_elapsed,
     segments_to_srt,
+    shared_queue,
     start_transcription_job,
 )
 
@@ -232,12 +233,15 @@ def _resolve_input(
 
 
 def _get_queue() -> TranscriptionJobQueue:
+    """全セッション共通のキュー(サービスで 1 本)。"""
     if "job_queue" not in st.session_state:
-        st.session_state["job_queue"] = TranscriptionJobQueue()
+        st.session_state["job_queue"] = shared_queue()
     return st.session_state["job_queue"]
 
 
-def _start_job_from_item(item: QueueItem) -> TranscriptionJob:
+def _start_job_from_item(
+    item: QueueItem, on_done: Optional[Callable[[TranscriptionJob], None]] = None
+) -> TranscriptionJob:
     """`TranscriptionJobQueue.dispatch_next()` へ渡す起動関数(キュー項目からジョブを起動する)。"""
     settings = item.settings
     transcription_config = TranscriptionConfig(
@@ -248,7 +252,7 @@ def _start_job_from_item(item: QueueItem) -> TranscriptionJob:
         context=settings["context"],
     )
     transcriber = UnifiedTranscriber(transcription_config)
-    return start_transcription_job(transcriber, item.resolution.local_audio_path)
+    return start_transcription_job(transcriber, item.resolution.local_audio_path, on_done=on_done)
 
 
 def _start_resolution_job(
@@ -285,6 +289,7 @@ def _start_resolution_job(
             job_queue.resolve_failed(item, RuntimeError("URLを入力するか、ファイルをアップロードしてください。"))
             return
         job_queue.resolve_success(item, resolution)
+        _dispatch_next_job(job_queue)
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -350,30 +355,69 @@ def _enqueue_job(form_values: Dict[str, Any], settings_values: Dict[str, Any], c
 
 
 def _dispatch_next_job(job_queue: TranscriptionJobQueue) -> None:
-    """処理中ジョブが無ければ、キュー先頭の待機項目を起動する(要件4-2-2の自動連続処理)。"""
-    job_queue.dispatch_next(_start_job_from_item)
+    """処理中ジョブが無ければ、キュー先頭の待機項目を起動する(要件4-2-2の自動連続処理)。
+
+    解決スレッドと文字起こしスレッドから呼ぶ。画面の再描画には頼らない(tc-ops #2356)。
+    """
+
+    def _start(item: QueueItem) -> TranscriptionJob:
+        try:
+            return _start_job_from_item(item, lambda job: _finish_job(job_queue, item, job))
+        except Exception:
+            _cleanup_temp_file(item.resolution, notify=item.warnings.append)
+            raise
+
+    job_queue.dispatch_next(_start)
 
 
-def _cleanup_temp_file(resolution: InputResolution) -> None:
+def _finish_job(job_queue: TranscriptionJobQueue, item: QueueItem, job: TranscriptionJob) -> None:
+    """文字起こしスレッドの終わりに、結果を保存して項目を確定し、次の項目を起動する。
+
+    画面(`st.*`)には触れない。警告は `item.warnings` に残し、画面はそれを表示する。
+    """
+    try:
+        if job.error is not None:
+            _cleanup_temp_file(item.resolution, notify=item.warnings.append)
+            job_queue.mark_failed(item, error_message=str(job.error))
+        else:
+            output_file, gdrive_url = _save_and_record(job, item.resolution, item.settings, notify=item.warnings.append)
+            job_queue.mark_done(item, output_file=output_file, gdrive_url=gdrive_url)
+    except BaseException as e:  # noqa: BLE001 - ここで落ちると項目が「処理中」のまま残り、キューが止まる
+        logger.error("結果の保存に失敗しました item_id=%s error=%s", item.item_id, one_line(e, 1000))
+        job_queue.mark_failed(item, error_message=f"結果の保存に失敗しました: {e}")
+    _dispatch_next_job(job_queue)
+
+
+def _show_warning(message: str) -> None:
+    """`message` は、外部由来の部分を `markdown_safe` 済みにしてから渡す。"""
+    st.warning(message)
+
+
+def _cleanup_temp_file(resolution: InputResolution, notify: Optional[Callable[[str], None]] = None) -> None:
     """ダウンロードした一時音声ファイルを削除する(文字起こし失敗時の経路用。D5)。
-    削除対象の判定・削除は `core.cli_workflow.cleanup_input_audio`、ここでは警告表示だけを行う。"""
+    削除対象の判定・削除は `core.cli_workflow.cleanup_input_audio`、ここでは警告の通知だけを行う。"""
     warning = cleanup_input_audio(resolution)
     if warning:
-        st.warning(markdown_safe(warning))
+        (notify or _show_warning)(markdown_safe(warning))
 
 
 def _save_and_record(
-    job: TranscriptionJob, resolution: InputResolution, settings_values: Dict[str, Any]
+    job: TranscriptionJob,
+    resolution: InputResolution,
+    settings_values: Dict[str, Any],
+    notify: Optional[Callable[[str], None]] = None,
 ) -> tuple[str, Optional[str]]:
     """完了したジョブの結果を保存し、変換履歴を記録する(設計書§5-2の統合パターンをWebUI側でも踏襲)。
 
     保存・アップロード・履歴記録・一時ファイル削除は `core.cli_workflow.finalize_transcription`
-    (tc / transcribe.py と共通)で行い、ここでは結果を `st.warning` で表示するだけにする。
+    (tc / transcribe.py と共通)で行い、ここでは警告を `notify`(省略時は `st.warning`)へ渡すだけにする。
+    文字起こしスレッドから呼ぶときは、項目に残す `notify` を必ず渡す。
 
     戻り値は `(output_file, gdrive_url)`。呼び出し元(キュー項目単位)が結果の保持先を持つため、
     ここでは `st.session_state` の共有キーへは書き込まない(tc-ops #440: 複数ジョブが並行して
     キューに存在するため、単一の共有キーに書くと後続ジョブに上書きされる)。
     """
+    notify = notify or _show_warning
     outcome = finalize_transcription(
         result=job.result,
         resolution=resolution,
@@ -381,11 +425,13 @@ def _save_and_record(
         settings=settings_values,
     )
     if outcome.upload_error is not None:
-        st.warning(f"Google Driveアップロードに失敗しました: {markdown_safe(outcome.upload_error)}")
+        notify(f"Google Driveアップロードに失敗しました: {markdown_safe(outcome.upload_error)}")
+    elif outcome.upload_attempted and not outcome.gdrive_url:
+        notify("Google Driveアップロードに失敗しました(アップロード先の URL を取得できません。ログを確認してください)")
     if outcome.history_error is not None:
-        st.warning(f"変換履歴の記録に失敗しました: {markdown_safe(outcome.history_error)}")
+        notify(f"変換履歴の記録に失敗しました: {markdown_safe(outcome.history_error)}")
     if outcome.cleanup_warning:
-        st.warning(markdown_safe(outcome.cleanup_warning))
+        notify(markdown_safe(outcome.cleanup_warning))
 
     return str(outcome.output_file), outcome.gdrive_url
 
@@ -404,6 +450,8 @@ def _format_finished_item_label(item: QueueItem) -> str:
     画面上で区別できない問題(識別不能問題)と、なぜこの並び順なのかが読み取れない問題
     (表示順問題)の両方を改善する。"""
     status_label = "完了" if item.state == QueueItemState.DONE else "失敗"
+    if getattr(item, "warnings", None):  # 折りたたんだままでも警告があると分かるようにする
+        status_label += "・警告あり"
     return f"[{status_label}] #{item.item_id} {markdown_safe(item.label)} (確定 {_format_time(item.finished_at)})"
 
 
@@ -480,17 +528,6 @@ def _render_queue_and_result() -> None:
             if not apply_progress(current, message):
                 current.log.append(message)
 
-        if current.job.done:
-            if current.job.error is not None:
-                st.error(f"文字起こしに失敗しました: {markdown_safe(current.job.error)}")
-                _cleanup_temp_file(current.resolution)
-                job_queue.mark_failed(current, error_message=str(current.job.error))
-            else:
-                output_file, gdrive_url = _save_and_record(current.job, current.resolution, current.settings)
-                job_queue.mark_done(current, output_file=output_file, gdrive_url=gdrive_url)
-
-    _dispatch_next_job(job_queue)
-
     st.subheader("キュー状態")
 
     resolving = job_queue.resolving
@@ -523,10 +560,20 @@ def _render_queue_and_result() -> None:
                     f"投入順: {item.item_id}件目 / 投入時刻: {_format_time(item.submitted_at)} / "
                     f"確定時刻: {_format_time(item.finished_at)}"
                 )
+                for warning in item.warnings:
+                    _show_warning(warning)
                 if item.state == QueueItemState.DONE:
                     _render_result_detail(item)
                 else:
                     st.error(f"文字起こしに失敗しました: {markdown_safe(item.error_message)}")
+                    # 保存に失敗した場合は、結果の本文がメモリに残っているので表示する
+                    if item.job is not None and item.job.result is not None:
+                        st.text_area(
+                            "文字起こし結果(未保存)",
+                            value=item.job.result.text,
+                            height=300,
+                            key=f"unsaved_text_area_{item.item_id}",
+                        )
 
 
 # 履歴DB操作は core.history へ移設済み。既存テスト(tests/test_webui_history_cleanup.py)が

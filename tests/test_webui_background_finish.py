@@ -2,13 +2,14 @@
 
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from conftest import redirect_output
 
 import webui
-from core import cli_workflow
+from core import cli_workflow, webui_workflow
 from core.cli_workflow import InputResolution
 from core.transcription_interface import TranscriptionResult
 from core.webui_workflow import QueueItemState, TranscriptionJobQueue
@@ -116,13 +117,18 @@ def test_save_failure_is_reported_and_text_is_kept(env):
     assert items[0].job.result.text == "text of a"
 
 
-def test_two_sessions_do_not_transcribe_at_the_same_time(env):
+def test_sessions_share_one_queue_and_do_not_transcribe_at_the_same_time(env, monkeypatch):
     FakeTranscriber.delay = 0.1
-    queues = [TranscriptionJobQueue() for _ in range(3)]
-    items = [q.enqueue("x", _resolution(), SETTINGS) for q in queues]
+    monkeypatch.setattr(webui_workflow, "_SHARED_QUEUE", TranscriptionJobQueue())
+    items = []
 
-    for q in queues:
-        webui._dispatch_next_job(q)
+    for _ in range(3):  # ブラウザのセッション 3 つ(タブ・再読み込み)
+        monkeypatch.setattr(webui.st, "session_state", {})
+        queue = webui._get_queue()
+        items.append(queue.enqueue("x", _resolution(), SETTINGS))
+        webui._dispatch_next_job(queue)
+
+    assert queue.items == items
 
     _wait(lambda: all(i.state == QueueItemState.DONE for i in items))
     assert FakeTranscriber.peak == 1
@@ -164,3 +170,55 @@ def test_dispatch_is_logged_only_when_the_queue_changes(caplog):
         for _ in range(5):
             queue.dispatch_next(lambda item: None)
     assert sum("dispatch_next" in r.message for r in caplog.records) == 1
+
+
+def test_results_finished_in_the_same_second_do_not_overwrite_each_other(env, monkeypatch):
+    monkeypatch.setattr(cli_workflow, "build_output_file", lambda d: d / "20260101_000000_transcription.txt")
+
+    paths = [cli_workflow.save_transcription_text(SimpleNamespace(text=t, metadata={}, segments=[]), env.tmp / "out")
+             for t in ("one", "two", "three")]
+
+    assert [p.name for p in paths] == [
+        "20260101_000000_transcription.txt",
+        "20260101_000000_transcription_2.txt",
+        "20260101_000000_transcription_3.txt",
+    ]
+    assert [p.read_text(encoding="utf-8") for p in paths] == ["one", "two", "three"]
+
+
+def test_item_that_cannot_start_does_not_stall_the_queue(env, monkeypatch):
+    def factory(config):
+        if config.model == "broken":
+            raise ValueError("unknown model")
+        return FakeTranscriber(config)
+
+    monkeypatch.setattr(webui, "UnifiedTranscriber", factory)
+    queue = TranscriptionJobQueue()
+    broken = queue.enqueue("a", _resolution(), dict(SETTINGS, model="broken"))
+    ok = queue.enqueue("b", _resolution(), SETTINGS)
+
+    webui._dispatch_next_job(queue)
+
+    _wait(lambda: ok.state == QueueItemState.DONE)
+    assert broken.state == QueueItemState.FAILED
+    assert broken.error_message == "unknown model"
+
+
+def test_warnings_and_unsaved_text_are_rendered():
+    from streamlit.testing.v1 import AppTest
+
+    queue = TranscriptionJobQueue()
+    item = queue.enqueue("x", _resolution(), SETTINGS)
+    queue.dispatch_next(lambda i: SimpleNamespace(
+        done=True, error=None, result=SimpleNamespace(text="残った本文"), progress_queue=None))
+    item.warnings.append("アップロードに失敗しました")
+    queue.mark_failed(item, error_message="結果の保存に失敗しました")
+
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "webui.py"), default_timeout=30)
+    at.session_state["job_queue"] = queue
+    at.run()
+
+    assert not at.exception
+    assert any("警告あり" in e.label for e in at.expander)
+    assert any(w.value == "アップロードに失敗しました" for w in at.warning)
+    assert any(t.value == "残った本文" for t in at.text_area)

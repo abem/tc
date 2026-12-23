@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from core.cli_common import build_output_file, detect_input_type, upload_text_to_gdrive_sibling
 from core.paths import OUTPUT_DIR
+from core.qwen3_text import format_time_ranges
 
 if TYPE_CHECKING:
     from core.transcription_interface import TranscriptionResult
@@ -92,7 +93,17 @@ def save_transcription_text(result: "TranscriptionResult", output_dir: Path) -> 
     """文字起こし結果をタイムスタンプ付きファイル名で保存し、パスを返す(D4)。"""
     output_path = build_output_file(Path(output_dir))
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(format_transcript_text(result), encoding="utf-8")
+    text = format_transcript_text(result)
+    # ファイル名は秒単位なので、同じ秒に終わった結果が互いを上書きしないよう、排他で作って連番を付ける
+    base, number = output_path, 1
+    while True:
+        try:
+            with output_path.open("x", encoding="utf-8") as output:
+                output.write(text)
+            break
+        except FileExistsError:
+            number += 1
+            output_path = base.with_name(f"{base.stem}_{number}{base.suffix}")
     logger.info("結果を保存: %s", output_path)
     return output_path
 
@@ -107,6 +118,8 @@ def resolve_input_audio(
     """Resolve input source to a local audio path."""
     detected = detect_input_type(source)
     source_type = detected["type"]
+    if source_type not in ("local", "unknown"):
+        source = detected["source"]  # URL は前後の空白を除いた形で扱う
 
     def status(message: str) -> None:
         if on_status:
@@ -371,6 +384,8 @@ def record_transcription_history(
     metadata = result.metadata or {}
     source_title = resolution.metadata.get("title") if resolution.metadata else None
     context_hints_used = bool(settings.get("context") or "")
+    sparse_ranges = metadata.get("sparse_ranges")
+    notes = f"ほぼ空の区間: {format_time_ranges(sparse_ranges)}" if sparse_ranges else None
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
@@ -405,7 +420,7 @@ def record_transcription_history(
                 result.text,
                 str(output_file),
                 gdrive_url,
-                None,
+                notes,
             ),
         )
         conn.commit()

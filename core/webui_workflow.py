@@ -37,12 +37,20 @@ class TranscriptionJob:
         self.done: bool = False
 
 
-def start_transcription_job(transcriber: "UnifiedTranscriber", audio_path: str, **kwargs: Any) -> TranscriptionJob:
+def start_transcription_job(
+    transcriber: "UnifiedTranscriber",
+    audio_path: str,
+    on_done: Optional[Callable[[TranscriptionJob], None]] = None,
+    **kwargs: Any,
+) -> TranscriptionJob:
     """`UnifiedTranscriber.transcribe()` を別スレッドで実行し、進捗をqueue経由で共有する。
 
     `UnifiedTranscriber.transcribe()` 自体は変更しない(設計書§5)。既存の
     `progress_callback` 引数(`core/transcription_interface.py`)を利用して
     進捗メッセージをqueueへ流し込む。
+
+    `on_done` は文字起こしが終わったあと(成功・失敗とも)、同じスレッドで呼ぶ。保存などの後処理は
+    ここで行う。画面の再描画を待つと、タブを閉じたときに結果が失われる(tc-ops #2356)。
     """
     job = TranscriptionJob()
 
@@ -58,6 +66,8 @@ def start_transcription_job(transcriber: "UnifiedTranscriber", audio_path: str, 
             job.error = e
         finally:
             job.done = True
+            if on_done is not None:
+                on_done(job)
 
     thread = threading.Thread(target=_run, daemon=True)
     job.thread = thread
@@ -115,6 +125,7 @@ class QueueItem:
     output_file: Optional[str] = None
     gdrive_url: Optional[str] = None
     error_message: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)  # 保存・アップロード等の警告。画面の再描画で消えないよう項目に残す
     resolve_error: Optional[BaseException] = None
     progress: Optional[float] = None  # 0.0〜1.0。None=進捗率は不明(経過時間のみ表示)
     progress_text: str = ""
@@ -124,13 +135,16 @@ class TranscriptionJobQueue:
     """複数の文字起こしジョブを逐次処理するためのキュー(WebUI用、tc-ops #440)。
 
     同時実行は1件のみ(GPU/モデルが1インスタンスのみの制約により並列実行は対象外)。
-    `dispatch_next()` を定期的に呼び出すことで、処理中ジョブが無いときに次の待機項目を
-    自動的に起動する。
+    項目の解決が終わったときと、ジョブが終わったときに `dispatch_next()` を呼ぶことで、次の待機項目を
+    起動する。解決スレッド・文字起こしスレッド・画面から同時に呼ばれるため、変更はロックの中で行う。
+    状態(`item.state`)は、ほかの項目を書き終えてから最後に変える(画面がロックなしで読むため)。
     """
 
     def __init__(self) -> None:
         self.items: List[QueueItem] = []
         self._next_id: int = 1
+        self._lock = threading.RLock()
+        self._last_dispatch_log: Optional[tuple] = None
 
     def enqueue(self, label: str, resolution: "InputResolution", settings: Dict[str, Any]) -> QueueItem:
         """新規項目を`QUEUED`状態でキュー末尾に追加する(実行中ジョブがあっても追加投入可能)。
@@ -138,10 +152,11 @@ class TranscriptionJobQueue:
         `resolution`が既に確定している場合に使う(既存呼び出し元・既存テストとの後方互換のため
         シグネチャ・挙動を変更しない)。投入時点でダウンロード等が未完了の場合は`enqueue_pending()`
         を使う(tc-ops #440是正3)。"""
-        item = QueueItem(label=label, resolution=resolution, settings=dict(settings), item_id=self._next_id)
-        self._next_id += 1
-        self.items.append(item)
-        logger.info("状態遷移 item_id=%s (新規)->QUEUED label=%s", item.item_id, label)
+        with self._lock:
+            item = QueueItem(label=label, resolution=resolution, settings=dict(settings), item_id=self._next_id)
+            self._next_id += 1
+            logger.info("状態遷移 item_id=%s (新規)->QUEUED label=%s", item.item_id, label)
+            self.items.append(item)
         return item
 
     def enqueue_pending(self, label: str, settings: Dict[str, Any]) -> QueueItem:
@@ -152,28 +167,31 @@ class TranscriptionJobQueue:
         Streamlitの`RerunException`(`st.foo`呼び出し経由でのみ送出される)による中断を
         原理的に受けない。呼び出し元は本メソッドの直後にダウンロード等をバックグラウンド
         スレッドで開始し、完了時に`resolve_success()`/`resolve_failed()`を呼ぶこと。"""
-        item = QueueItem(label=label, settings=dict(settings), state=QueueItemState.RESOLVING, item_id=self._next_id)
-        self._next_id += 1
-        self.items.append(item)
-        logger.info("状態遷移 item_id=%s (新規)->RESOLVING label=%s", item.item_id, label)
+        with self._lock:
+            item = QueueItem(label=label, settings=dict(settings), state=QueueItemState.RESOLVING, item_id=self._next_id)
+            self._next_id += 1
+            logger.info("状態遷移 item_id=%s (新規)->RESOLVING label=%s", item.item_id, label)
+            self.items.append(item)
         return item
 
     def resolve_success(self, item: QueueItem, resolution: "InputResolution") -> None:
         """`RESOLVING`項目の解決(ダウンロード等)が成功した場合に`QUEUED`へ遷移する(tc-ops #440是正3)。"""
-        logger.info("状態遷移 item_id=%s RESOLVING->QUEUED label=%s", item.item_id, item.label)
-        item.resolution = resolution
-        item.state = QueueItemState.QUEUED
-        item.progress, item.progress_text = None, ""  # 解決段階の進捗(ダウンロード)を文字起こし段階へ持ち越さない
+        with self._lock:
+            logger.info("状態遷移 item_id=%s RESOLVING->QUEUED label=%s", item.item_id, item.label)
+            item.resolution = resolution
+            item.progress, item.progress_text = None, ""  # 解決段階の進捗(ダウンロード)を文字起こし段階へ持ち越さない
+            item.state = QueueItemState.QUEUED
 
     def resolve_failed(self, item: QueueItem, error: BaseException) -> None:
         """`RESOLVING`項目の解決(ダウンロード等)が失敗した場合に`FAILED`へ遷移する(tc-ops #440是正3)。
 
         後続の`RESOLVING`/`QUEUED`項目には影響しない。"""
-        logger.info("状態遷移 item_id=%s RESOLVING->FAILED error=%s", item.item_id, one_line(error, 1000))
-        item.resolve_error = error
-        item.error_message = str(error)
-        item.state = QueueItemState.FAILED
-        item.finished_at = time.time()
+        with self._lock:
+            logger.info("状態遷移 item_id=%s RESOLVING->FAILED error=%s", item.item_id, one_line(error, 1000))
+            item.resolve_error = error
+            item.error_message = str(error)
+            item.finished_at = time.time()
+            item.state = QueueItemState.FAILED
 
     @property
     def resolving(self) -> List[QueueItem]:
@@ -201,36 +219,61 @@ class TranscriptionJobQueue:
         処理中の項目がある間は何もしない(逐次処理・並列実行対象外)。`starter` は
         `QueueItem` を受け取り `TranscriptionJob` を返す呼び出し可能オブジェクト
         (本番では `start_transcription_job()` をラップしたもの、テストではモック)。
+        `starter` が例外を出した項目は `FAILED` にして、次の待機項目へ進む。
+
+        ログは、処理中の項目か待機件数が変わったときだけ出す。
         """
-        current_item = self.current
-        pending = self.queued
-        logger.info("dispatch_next呼び出し current_item_id=%s queued_count=%d", current_item.item_id if current_item is not None else None, len(pending))
-        if current_item is not None:
-            return None
-        if not pending:
-            return None
-        item = pending[0]
-        item.job = starter(item)
-        item.state = QueueItemState.PROCESSING
-        item.started_at = time.time()
-        item.progress, item.progress_text = None, ""
-        logger.info("状態遷移 item_id=%s QUEUED->PROCESSING label=%s", item.item_id, item.label)
-        return item
+        with self._lock:
+            while True:
+                current_item = self.current
+                pending = self.queued
+                snapshot = (current_item.item_id if current_item is not None else None, len(pending))
+                if snapshot != self._last_dispatch_log:
+                    self._last_dispatch_log = snapshot
+                    logger.info("dispatch_next呼び出し current_item_id=%s queued_count=%d", *snapshot)
+                if current_item is not None or not pending:
+                    return None
+                item = pending[0]
+                try:
+                    item.job = starter(item)
+                except Exception as e:  # noqa: BLE001 - 起動できない項目でキュー全体を止めない
+                    logger.info("状態遷移 item_id=%s QUEUED->FAILED error=%s", item.item_id, one_line(e, 1000))
+                    item.error_message = str(e)
+                    item.finished_at = time.time()
+                    item.state = QueueItemState.FAILED
+                    continue
+                item.started_at = time.time()
+                item.progress, item.progress_text = None, ""
+                logger.info("状態遷移 item_id=%s QUEUED->PROCESSING label=%s", item.item_id, item.label)
+                item.state = QueueItemState.PROCESSING
+                return item
 
     def mark_done(self, item: QueueItem, *, output_file: Optional[str], gdrive_url: Optional[str]) -> None:
         """処理中項目を完了(`DONE`)へ遷移する。"""
-        logger.info("状態遷移 item_id=%s PROCESSING->DONE output_file=%s", item.item_id, output_file)
-        item.state = QueueItemState.DONE
-        item.output_file = output_file
-        item.gdrive_url = gdrive_url
-        item.finished_at = time.time()
+        with self._lock:
+            logger.info("状態遷移 item_id=%s PROCESSING->DONE output_file=%s", item.item_id, output_file)
+            item.output_file = output_file
+            item.gdrive_url = gdrive_url
+            item.finished_at = time.time()
+            item.state = QueueItemState.DONE
 
     def mark_failed(self, item: QueueItem, *, error_message: str) -> None:
         """処理中項目を失敗(`FAILED`)へ遷移する。後続の`QUEUED`項目の起動は妨げない。"""
-        logger.info("状態遷移 item_id=%s PROCESSING->FAILED error=%s", item.item_id, one_line(error_message, 1000))
-        item.state = QueueItemState.FAILED
-        item.error_message = error_message
-        item.finished_at = time.time()
+        with self._lock:
+            logger.info("状態遷移 item_id=%s PROCESSING->FAILED error=%s", item.item_id, one_line(error_message, 1000))
+            item.error_message = error_message
+            item.finished_at = time.time()
+            item.state = QueueItemState.FAILED
+
+
+# WebUI のサービス(プロセス)で 1 本だけのキュー。ブラウザのセッションごとに持つと、タブを閉じた・
+# 再読み込みしたときに見えなくなり、セッションの数だけ GPU の処理が同時に走る(tc-ops #2356)。
+# 画面のスクリプトは再実行のたびに作り直されるので、インポートされるこのモジュールに置く。
+_SHARED_QUEUE = TranscriptionJobQueue()
+
+
+def shared_queue() -> TranscriptionJobQueue:
+    return _SHARED_QUEUE
 
 
 def apply_progress(item: QueueItem, message: str) -> bool:

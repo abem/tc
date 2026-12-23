@@ -150,7 +150,7 @@ export TC_OUTPUT_DIR=/data/tc-output    # tc の出力先（省略時はリポ�
 ./tc audio.wav --language ja          # 言語を指定（省略時は config.yaml の値。既定は自動判定）
 ./tc audio.wav --device cuda          # cuda / cpu / auto
 ./tc audio.wav --model "openai/whisper-large-v3"   # モデルを上書き
-./tc audio.wav --output-dir ./output  # 出力ディレクトリ（既定: output）
+./tc audio.wav --output-dir ./output  # 出力ディレクトリ（既定: リポジトリ直下の output）
 ./tc audio.wav --no-upload            # Google Driveへアップロードしない
 ./tc --folder-id <フォルダID>          # Google Drive入力のアップロード先を指定
 ./tc audio.wav --dry-run              # 起動確認のみ（文字起こししない）

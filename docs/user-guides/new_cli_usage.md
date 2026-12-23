@@ -39,7 +39,7 @@
                      （省略時は config.yaml の gdrive.url を使用）
 
 オプション:
-  --output-dir DIR   出力ディレクトリ（デフォルト: output）
+  --output-dir DIR   出力ディレクトリ（デフォルト: リポジトリ直下の output/）
   --no-upload        Google Driveへのアップロードをスキップ
   --model MODEL      使用するモデル（config.yaml の whisper.model を上書き）
   --language LANG    言語コード（config.yaml の whisper.language を上書き）
@@ -84,7 +84,7 @@
   yt-dlp の呼び出しにはタイムアウトがある（メタデータ 60 秒、ダウンロード中に出力が 300 秒途絶えると中断）。
   詳細は [トラブルシューティング](TROUBLESHOOTING.md)。
 - 画面には、保存先に続けて結果の先頭 500 文字のプレビュー（`文字起こし結果（最初の500文字）:`）が出る。
-- 変換履歴は `output/history.db` に記録される（実行したディレクトリ基準のパスで、`--output-dir` では変わらない。
+- 変換履歴は `output/history.db` に記録される（リポジトリ直下の `output/` にあり、`--output-dir` では変わらない。
   記録に失敗しても処理は続行し、`変換履歴の記録に失敗しました: ...` と表示する）。
 
 ### 使えるモデルとエンジン
@@ -206,7 +206,7 @@ uv run streamlit run webui.py --server.headless true --server.port 8501
 | ファイル・ディレクトリ | 内容 | 出す入口 |
 |------------------------|------|----------|
 | `output/<日時>_transcription.txt` | 文字起こし結果（`--output-dir` で変更できるのは `./tc` だけ） | すべて |
-| `output/history.db` | 変換履歴（SQLite）。実行したディレクトリ基準で固定 | すべて |
+| `output/history.db` | 変換履歴（SQLite）。リポジトリ直下の `output/`（`TC_OUTPUT_DIR` で変更可） | すべて |
 | `logs/transcription.log` | 実行ログ（pytest 実行中は `logs/transcription_test.log`） | すべて |
 | `output/uploads/` | アップロードされたファイル（7 日で削除） | WebUI のみ |
 | `output/queue_downloads/` | URL 入力のダウンロードの作業領域（1 日で削除） | WebUI のみ |

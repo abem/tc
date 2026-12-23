@@ -113,7 +113,7 @@ from datetime import datetime
 log, since = sys.argv[1], sys.argv[2]
 ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 tr_re = re.compile(r"状態遷移 item_id=(\d+) (?:\(新規\)|\w+)->(\w+)")
-# item_id はブラウザセッションごとに 1 から採番されるため、別セッションの項目と衝突する。
+# 以前の版の WebUI は item_id をブラウザセッションごとに 1 から採番するため、別セッションの項目と衝突する。
 # item_id で最後の状態を上書きすると、別セッションの終了(DONE / FAILED)が、処理中の項目を隠してしまう。
 # そこで、項目の作成(`(新規)->...`)と終了(`->DONE` / `->FAILED`)の回数を item_id ごとに数え、
 # 作成が終了を上回っている(=終了していない項目がある)かで判断する。

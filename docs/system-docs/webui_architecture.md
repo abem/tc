@@ -343,9 +343,8 @@ journalctl --user -u tc-webui.service -n 20 --no-pager
 **再起動の前に（必須）**: 再起動・停止すると、処理中のジョブ（ダウンロード・文字起こし）と、処理待ちの項目は
 失われる（ジョブのスレッドとキューはサービスのプロセスの中にあるため。§8）。
 
-1. WebUI の画面（キュー状態）で、解決中・待機・処理中の項目が無いことを確認する。ただしキューは
-   ブラウザセッション単位なので（§8）、別のブラウザの投入分は画面に出ない。処理中のジョブがあるうちは、
-   ブラウザのタブを閉じない・再読み込みしない（完了後の保存と履歴の記録が走らなくなる。§8）。
+1. WebUI の画面（キュー状態）で、解決中・待機・処理中の項目が無いことを確認する。キューはサービスで 1 本なので、
+   どのブラウザから投入した分もここに出る（§8）。
 2. 画面で確認できない場合は、`logs/transcription.log` の `状態遷移` 行で、サービスの起動後に
    DONE / FAILED になっていない `item_id` が無いことを確認する。
 3. 統合してから再起動する場合は、`scripts/release_dev_main.sh` を使う。スクリプトが上の確認を
@@ -371,57 +370,54 @@ journalctl --user -u tc-webui.service -n 20 --no-pager
 **画面の構成**: `main()`（`webui.py`）は「文字起こし」と「履歴」の 2 つのタブを作る。「文字起こし」タブは
 入力フォーム、設定パネル、コンテキストのヒント、「キューに追加」ボタン、キューの表示（フラグメント）の順。
 
-**キューはブラウザセッション単位**: ジョブキュー（`TranscriptionJobQueue`）は `st.session_state["job_queue"]` に
-持つ（`_get_queue()`、`webui.py` L232-235）。`st.session_state` は Streamlit が**ブラウザのセッションごと**に持つ
-ので、コードの読解からは次のことになる（**実機では未確認**）。
+**キューはサービスで 1 本**: ジョブキュー（`TranscriptionJobQueue`）は `core/webui_workflow.py` の
+`shared_queue()` が返す 1 つを、すべてのブラウザセッションが使う（`_get_queue()`、`webui.py` L235-239。
+tc-ops #2356）。
 
-- 別のタブや別のブラウザ、ページの再読み込みでは、新しいセッションになり、**キューの一覧（待機・処理中・完了済み）が
-  見えなくなる**。
-- 文字起こしのスレッドと解決のスレッドはサービスのプロセスの中で動き続けるが、**完了後の処理は走らない**。
-  `_save_and_record`（`finalize_transcription` の呼び出し。保存・アップロード・履歴の記録）を呼ぶのは、
-  `_render_queue_and_result()`（`@st.fragment(run_every="1s")`）だけで、`job.done` の判定と `mark_done` もそこだけにある。
-  スレッドは結果を `job.result` に持つだけで、保存はしない。セッションが消える（タブを閉じる・再読み込み）と
-  フラグメントが走らないので、**結果は `output/` に保存されず、履歴にも記録されず、ログに DONE も出ない**
-  （`webui.py` の `_save_and_record` の呼び出しは L481 の 1 か所。コードの読解による）。
-  **運用上は、処理中のジョブがあるうちは、ブラウザのタブを閉じない・再読み込みしない。**
-- 同じ理由で、複数の人（複数のブラウザ）が投入した分は、互いのキューには出ない。ただし処理は**サービス全体で 1 件ずつ
-  ではなく、セッションごとに 1 件**（キューがセッションごとにあるため）。複数のセッションから投入すると、
-  GPU 上で複数の文字起こしが同時に走り得る（コードの読解による。この点も実機未確認）。
-- サービスを再起動すると、プロセスのスレッドとセッションが失われ、処理中・待機中の項目は消える（§7「再起動の前に」）。
+![投入から表示まで。画面の「キューに追加」で解決スレッドが入力を取得し、次の項目を起動する(同時に 1 件)。文字起こしはスレッドで推論し、同じスレッドが保存と送信と履歴の記録をして、次の項目を起動する。状態と警告は共有キューに残り、画面は表示だけをする](../figures/webui_finish.svg)
 
-**スレッド**: 文字起こしのスレッド（`start_transcription_job`、`core/webui_workflow.py`）と、入力解決のスレッド
-（`_start_resolution_job`、`webui.py`）は、どちらもデーモンスレッドで、画面の再描画（スクリプトの再実行）とは独立に動く。
-画面の更新は `@st.fragment(run_every="1s")` の `_render_queue_and_result()`（`webui.py` L463-）が毎秒呼ばれて行い、
-状態の遷移（開始・完了・失敗の確定）もこの関数が行う。
+- どのタブ・ブラウザ・再読み込み後の画面にも、同じ一覧（解決中・待機・処理中・完了済み）が出る。
+- 文字起こしは**サービス全体で同時に 1 件**。
+- 完了後の保存・アップロード・履歴の記録と、次の項目の起動は、文字起こしスレッドが行う
+  （`_finish_job`、`webui.py` L373-388）。**タブを閉じても結果は保存される**。
+- 保存に失敗した項目は FAILED になり、結果の本文は完了済み一覧に「未保存」として残る（サービスの再起動まで）。
+- サービスを再起動すると、処理中・待機中の項目と完了済み一覧は消える（§7「再起動の前に」）。履歴は DB に残る。
+
+**スレッド**: 入力解決のスレッド（`_start_resolution_job`、`webui.py`）は、解決に成功したら `_dispatch_next_job` を呼ぶ。
+文字起こしのスレッド（`start_transcription_job`、`core/webui_workflow.py`）は、終わりに `on_done` で `_finish_job` を呼ぶ。
+どちらもデーモンスレッドで、画面の再描画（スクリプトの再実行）とは独立に動き、`st.*` を呼ばない。
+画面の更新は `@st.fragment(run_every="1s")` の `_render_queue_and_result()`（`webui.py` L520-）が
+毎秒呼ばれて行う。この関数は表示だけで、状態を変えない。
 
 ## 9. キュー項目の状態遷移
 
-`QueueItemState`（`core/webui_workflow.py` L68-93）は 5 つの状態を持つ。`str` を継承した `Enum` なので、Streamlit の
+`QueueItemState`（`core/webui_workflow.py` L78-103）は 5 つの状態を持つ。`str` を継承した `Enum` なので、Streamlit の
 自動リロードでモジュールが再読込されても `QueueItemState.DONE == "done"` が成り立つ（tc-ops #548 の是正）。
 
 ![キュー項目の状態遷移。新規投入は RESOLVING になり、解決に成功すれば QUEUED、失敗すれば FAILED。QUEUED は先頭から PROCESSING になり、保存まで成功すれば DONE、処理に失敗すれば FAILED。DONE と FAILED は終端](../figures/webui_states.svg)
 
 | 遷移 | メソッド（`core/webui_workflow.py`） | 呼び出し元 | 条件 |
 |---|---|---|---|
-| (新規)→RESOLVING | `enqueue_pending`（L147-159） | `webui._enqueue_job`（L344） | 「キューに追加」で、URL かアップロードがある |
-| RESOLVING→QUEUED | `resolve_success`（L161-166） | `_start_resolution_job` の `_run`（`webui.py` L285） | 解決が成功。`resolution` を設定し、進捗を初期化する |
-| RESOLVING→FAILED | `resolve_failed`（L168-176） | `_run` の例外（`webui.py` L277）、または `resolution is None`（L283） | 解決で例外、または入力が無い。後続の項目には影響しない |
-| QUEUED→PROCESSING | `dispatch_next`（L198-218） | `_dispatch_next_job`（`webui.py` L350-352。フラグメントが毎秒呼ぶ、L484） | PROCESSING が無く QUEUED があるとき、先頭を起動する（同時に 1 件） |
-| PROCESSING→DONE | `mark_done`（L220-226） | フラグメント（`webui.py` L482） | `job.done` かつ `job.error is None`（保存・アップロード・履歴・一時音声の削除のあと） |
-| PROCESSING→FAILED | `mark_failed`（L228-233） | フラグメント（`webui.py` L479） | `job.done` かつ `job.error` がある |
+| (新規)→RESOLVING | `enqueue_pending`（L162-175） | `webui._enqueue_job`（L351） | 「キューに追加」で、URL かアップロードがある |
+| RESOLVING→QUEUED | `resolve_success`（L177-183） | `_start_resolution_job` の `_run`（`webui.py` L291） | 解決が成功。`resolution` を設定し、進捗を初期化する |
+| RESOLVING→FAILED | `resolve_failed`（L185-194） | `_run` の例外（`webui.py` L283）、または `resolution is None` | 解決で例外、または入力が無い。後続の項目には影響しない |
+| QUEUED→PROCESSING | `dispatch_next`（L216-249） | `_dispatch_next_job`（解決の成功時と、ジョブの終了時） | PROCESSING が無く QUEUED があるとき、先頭を起動する（同時に 1 件） |
+| QUEUED→FAILED | `dispatch_next` | 同上 | 起動そのものが例外になった。次の待機項目へ進む |
+| PROCESSING→DONE | `mark_done`（L251-258） | `_finish_job`（文字起こしスレッド） | `job.error is None`（保存・アップロード・履歴・一時音声の削除のあと） |
+| PROCESSING→FAILED | `mark_failed`（L260-266） | `_finish_job`（文字起こしスレッド） | `job.error` がある、または結果の保存に失敗した |
 
 - **DONE と FAILED は終端**で、以後は遷移しない。FAILED の項目があっても、後続の QUEUED は止まらない。
-- `enqueue`（L135-145。直接 QUEUED にする）は `webui.py` からは呼ばれない。テストと後方互換のために残している。
+- `enqueue`（L149-160。直接 QUEUED にする）は `webui.py` からは呼ばれない。テストと後方互換のために残している。
 - 遷移のたびに `logs/transcription.log` へ `状態遷移 item_id=N A->B ...` が出る（新規は `(新規)->RESOLVING`）。
   リリース用スクリプトは、この行でジョブの有無を判定する（[運用・リリース手順書](release_operations.md)）。
 
 ## 10. 1 件の処理の流れ
 
-同時に処理するのは 1 件（GPU とモデルが 1 インスタンスのため。`TranscriptionJobQueue` の docstring）。
+同時に処理するのはサービス全体で 1 件（GPU とモデルが 1 インスタンスのため。`TranscriptionJobQueue` の docstring）。
 投入は処理中でも受け付ける。
 
 - **入力フォーム**: URL（YouTube / X / Google Drive）かファイルのアップロード。「キューに追加」で `_enqueue_job` を呼ぶ。
-- **`_enqueue_job`**（`webui.py` L305-347）: 入力の検証（どちらも無ければエラー表示）→ 投入ごとの token の生成
+- **`_enqueue_job`**（`webui.py` L312-354）: 入力の検証（どちらも無ければエラー表示）→ 投入ごとの token の生成
   （`uuid4` の先頭 8 文字）→ 設定の確定（`device` を解決し、コンテキストを書き戻す）→ ラベルの決定（URL は 1 行化、
   アップロードは保存名と同じ安全な名前）→ `_sweep_old_files`（§11）→ `enqueue_pending`（RESOLVING）→ 解決スレッドの開始。
   この関数は `st.*` の呼び出し（Streamlit の暗黙の中断点）を、入力検証のエラー表示を除いて含まず、
@@ -429,14 +425,15 @@ journalctl --user -u tc-webui.service -n 20 --no-pager
 - **解決スレッド**（`_start_resolution_job` の `_run`）: `_resolve_input` で、URL なら `resolve_input_audio`
   （ダウンロード。`output/queue_downloads/<token>/`）、アップロードなら保存（§11）。成功なら `resolve_success`、
   例外か入力なしなら `resolve_failed`。
-- **QUEUED → PROCESSING**: フラグメントが毎秒 `dispatch_next` を呼び、`_start_job_from_item` が設定から
+- **QUEUED → PROCESSING**: `_dispatch_next_job` が `dispatch_next` を呼び、`_start_job_from_item` が設定から
   `TranscriptionConfig` と `UnifiedTranscriber` を作って、文字起こしスレッドを開始する。
 - **文字起こしスレッド**: `UnifiedTranscriber.transcribe()` を `progress_callback` つきで実行する。結果は `job.result`、
-  例外は `job.error` に入り、最後に `job.done = True`。
-- **フラグメント**（毎秒）: `drain_progress` で進捗を取り出し `apply_progress` で反映（§11）。`job.done` になったら、
-  成功なら `_save_and_record`（`core.cli_workflow.finalize_transcription`: 保存 → アップロード → 履歴 → 一時音声の削除）
-  のあと `mark_done`、失敗なら一時音声を削除して `mark_failed`。
-- 完了した項目は「完了済み一覧」に出る（結果のプレビュー、保存先、Drive の URL）。
+  例外は `job.error` に入る。続けて同じスレッドで `_finish_job` を呼ぶ。成功なら `_save_and_record`
+  （`core.cli_workflow.finalize_transcription`: 保存 → アップロード → 履歴 → 一時音声の削除）のあと `mark_done`、
+  失敗なら一時音声を削除して `mark_failed`。最後に次の項目を起動する。
+- **フラグメント**（毎秒）: `drain_progress` で進捗を取り出し `apply_progress` で反映し（§11）、キューを表示する。
+- 完了した項目は「完了済み一覧」に出る（結果のプレビュー、保存先、Drive の URL）。アップロードや履歴の記録の
+  失敗などの警告は項目（`item.warnings`）に残り、見出しに「警告あり」が付く。
 
 ## 11. 進捗表示・作業領域・安全化・履歴
 
@@ -450,10 +447,10 @@ journalctl --user -u tc-webui.service -n 20 --no-pager
   （ノンブロッキング）で全部取り出す。率を出すのは Qwen3-ASR の長音声（チャンク）と Whisper（30 秒チャンク）。
 - **ダウンロード側**: `handlers/youtube.py` が yt-dlp の進捗行を `parse_ytdlp_progress` で率にして `emit_progress` で通知し、
   `on_status`（解決スレッドの `_on_status`）経由で、キューを通さずに直接 `apply_progress` へ渡す。
-- **`apply_progress`**（`core/webui_workflow.py` L236-243）: `ProgressMessage` なら `item.progress` と
+- **`apply_progress`**（`core/webui_workflow.py` L279-286）: `ProgressMessage` なら `item.progress` と
   `item.progress_text` に反映して `True` を返す。通常のメッセージは `False` を返し、呼び出し側が `item.log` に追記する
   （進捗は頻繁に届くので、ログには積まない）。
-- **表示**（`_render_item_progress`、`webui.py` L449-460）: 率があれば進捗バー、無ければ経過時間つきの文言。
+- **表示**（`_render_item_progress`、`webui.py` L505-516）: 率があれば進捗バー、無ければ経過時間つきの文言。
   経過は `format_elapsed`（`m:ss`、1 時間以上は `h:mm:ss`）、残りは `estimate_remaining`（経過 ×（1−率）÷ 率。
   **率が不明、または 3% 未満のときは出さない**）。率が取れない場合（短い音声、Nemotron）は経過時間のみ。
 - **持ち越さない**: 解決（ダウンロード）段階の進捗は、`resolve_success` と `dispatch_next` が `progress` を初期化するので、
@@ -466,7 +463,7 @@ journalctl --user -u tc-webui.service -n 20 --no-pager
 | `output/uploads/<一意>/<サニタイズ済み名>` | アップロードされたファイル | 7 日（`UPLOAD_RETENTION_DAYS`） |
 | `output/queue_downloads/<token>/` | URL 入力のダウンロード（処理後の音声は削除され、空のディレクトリや失敗時の部分ファイルが残る） | 1 日（`DOWNLOAD_RETENTION_DAYS`） |
 
-- 新しい投入のたびに、`_enqueue_job` が `_sweep_old_files`（`webui.py` L290-302）を呼び、`cleanup_old_entries`
+- 新しい投入のたびに、`_enqueue_job` が `_sweep_old_files`（`webui.py` L297-309）を呼び、`cleanup_old_entries`
   （`core/housekeeping.py`）で、保持期間を過ぎた項目を削除する。
 - **QUEUED / PROCESSING の項目が使うファイルは、古くても消さない**。シンボリックリンクは辿らず、消さない。
   1 件の削除に失敗しても警告だけで続行する。
@@ -480,7 +477,7 @@ journalctl --user -u tc-webui.service -n 20 --no-pager
   制御文字を除き、最大 200 文字（超える分は拡張子を残して切り詰め）にする。空・`.`・`..` は `upload`。
 - **保存先**: アップロードごとに `tempfile.mkdtemp` で一意なサブディレクトリを作り（同名のファイルを続けて
   アップロードしても互いを上書きしない）、保存先の親が `output/uploads/` の直下でなければ `ValueError`
-  （`_resolve_input`、`webui.py` L211-218）。
+  （`_resolve_input`、`webui.py` L214-221）。
 - **1 行化**: `one_line`（`core/utils.py`）が、URL・アップロード名・エラー文の制御文字を `\n`・`\x1b` のような
   見える形にエスケープし、`limit`（既定 200 文字、エラー文は 1000 文字）を超える分を `…` で切る。ログの偽装と
   端末の制御シーケンスの混入を防ぐ。
@@ -493,7 +490,7 @@ journalctl --user -u tc-webui.service -n 20 --no-pager
 - 記録は `finalize_transcription` が行う（tc / `transcribe.py` / WebUI 共通）。
 - 「古い履歴の一括削除」（履歴タブ）は **DB の行だけ**を消す。`output/` のファイルと Google Drive 上のファイルは消さない。
   UI は 2 段階（「① 対象件数を確認」→「② N 件を削除する」）で、確認時の日付と件数を `st.session_state` に持ち、
-  N を変えると確認が無効になる（`_render_history_cleanup_section`、`webui.py` L530-）。
+  N を変えると確認が無効になる（`_render_history_cleanup_section`、`webui.py` L585-）。
 
 ## 12. 変更時の注意
 

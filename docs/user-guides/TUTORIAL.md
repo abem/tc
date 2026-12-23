@@ -96,7 +96,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --output-dir OUTPUT_DIR
-                        出力ディレクトリ（デフォルト: output）
+                        出力ディレクトリ（デフォルト: リポジトリ直下の output/）
   --no-upload           Google Driveへのアップロードをスキップ
   --model MODEL         使用するモデル（config.yamlの設定を上書き）
   --language LANGUAGE   言語コード（config.yamlの設定を上書き）
@@ -139,7 +139,7 @@ ls -la *.wav
 `日時 - ロガー名 - INFO - ` で始まる行がログで、`logs/transcription.log` にも同じ内容が記録されます。
 `文字起こし完了:` と結果のプレビュー（500 文字を超えると `... (全N文字)` が付く）は、ログではなく画面への出力です。
 300 秒を超える音声では、`文字起こし中 N/M チャンク完了` のような進捗も表示されます。
-処理の記録は `output/history.db` にも追加されます（実行したディレクトリ基準のパスで、`--output-dir` を変えても
+処理の記録は `output/history.db` にも追加されます（リポジトリ直下の `output/` にあり、`--output-dir` を変えても
 移りません。記録に失敗しても文字起こしは続行され、`変換履歴の記録に失敗しました: ...` と表示されます）。
 
 4. **結果の確認**

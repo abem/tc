@@ -58,6 +58,7 @@ def start_transcription_job(
         job.progress_queue.put(message)
 
     def _run() -> None:
+        nonlocal transcriber
         try:
             job.result = transcriber.transcribe(
                 audio_path, progress_callback=_progress_callback, **kwargs
@@ -66,6 +67,7 @@ def start_transcription_job(
             job.error = e
         finally:
             job.done = True
+            transcriber = None  # on_done が次の項目を起動する前に、エンジンとモデルの参照を手放す
             if on_done is not None:
                 on_done(job)
 

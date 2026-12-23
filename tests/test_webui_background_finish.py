@@ -1,8 +1,10 @@
 """画面の再描画に頼らず、保存・次のジョブの開始まで進むことの検証。"""
 
 from unittest.mock import MagicMock
+import gc
 import threading
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -242,3 +244,36 @@ def test_finished_items_are_capped_but_unsaved_text_is_kept(monkeypatch):
 
     assert queue.finished == [unsaved, done[2]]
     assert queue.queued == [waiting]
+
+
+def test_failed_job_releases_the_model_before_the_next_one_starts(env, monkeypatch):
+    """例外の traceback 経由で、失敗した項目がモデル(VRAM)を掴み続けない。"""
+    models = []
+    alive_at_next_start = []
+
+    class Model:
+        pass
+
+    class FailingTranscriber:
+        def __init__(self, config):
+            gc.collect()
+            alive_at_next_start.extend(ref() for ref in models if ref() is not None)
+            self.model = Model()
+            models.append(weakref.ref(self.model))
+
+        def transcribe(self, audio_path, progress_callback=None):
+            raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(webui, "UnifiedTranscriber", FailingTranscriber)
+    queue = TranscriptionJobQueue()
+    items = [queue.enqueue(n, _resolution(n), SETTINGS) for n in "ab"]
+
+    webui._dispatch_next_job(queue)
+
+    _wait(lambda: all(i.state == QueueItemState.FAILED for i in items))
+    for item in items:
+        item.job.thread.join(timeout=5)
+    gc.collect()
+    assert alive_at_next_start == []
+    assert [ref() for ref in models] == [None, None]
+    assert [i.error_message for i in items] == ["CUDA out of memory"] * 2

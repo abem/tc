@@ -385,6 +385,8 @@ def _finish_job(job_queue: TranscriptionJobQueue, item: QueueItem, job: Transcri
     except BaseException as e:  # noqa: BLE001 - ここで落ちると項目が「処理中」のまま残り、キューが止まる
         logger.error("結果の保存に失敗しました item_id=%s error=%s", item.item_id, one_line(e, 1000))
         job_queue.mark_failed(item, error_message=f"結果の保存に失敗しました: {e}")
+    # 例外の traceback はエンジンとモデルを参照する。項目は共有キューに残るので、次の起動の前に手放す
+    job.error = None
     _dispatch_next_job(job_queue)
 
 

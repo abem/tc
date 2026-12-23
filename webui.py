@@ -45,6 +45,7 @@ from core.nemotron_engine import is_nemotron_model
 from core.transcription_interface import UnifiedTranscriber
 from core.housekeeping import cleanup_old_entries
 from core.paths import OUTPUT_DIR
+from core.qwen3_text import format_time_ranges
 from core.utils import markdown_link, markdown_safe, one_line, sanitize_upload_filename
 from core.webui_workflow import (
     QueueItem,
@@ -434,6 +435,12 @@ def _render_result_detail(item: QueueItem) -> None:
         st.warning(f"{failed}個のチャンクが失敗し、該当区間に[チャンクN失敗]プレースホルダが挿入されました")
     if repeated:
         st.warning(f"{repeated}個のチャンクで反復ループを検出しました")
+    sparse_ranges = metadata.get("sparse_ranges")
+    if sparse_ranges:
+        st.warning(
+            "文字起こしがほぼ空の区間があります(無音または取りこぼし): "
+            f"{format_time_ranges(sparse_ranges)}"
+        )
 
     st.text_area("文字起こし結果", value=result.text, height=300, key=f"result_text_area_{item.item_id}")
 

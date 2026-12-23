@@ -1,7 +1,7 @@
 """
 Qwen3-ASR の長音声チャンク処理(Qwen3ChunkingMixin)。
 
-長音声の CHUNK_THRESHOLD_SEC 単位の分割、反復ループ検出時の再試行・
+長音声の CHUNK_THRESHOLD_SEC 単位の分割、反復ループ検出時の
 無音区間分割・反復部分除去のフォールバックを持つ。Qwen3ASREngine が継承し、
 `_model` / `config` / `logger` / `_detect_repetition` / `_align_chunk` /
 `_format_text_with_breaks` / `_language_name_to_code` / `CHUNK_THRESHOLD_SEC`
@@ -13,6 +13,7 @@ from typing import Any, Callable, List, Optional, Tuple, TYPE_CHECKING
 
 from core.nemotron_engine import find_silence_boundary
 from core.progress import emit_progress
+from core.qwen3_text import format_time_ranges, is_sparse_text
 
 if TYPE_CHECKING:
     import numpy as np
@@ -43,17 +44,13 @@ class Qwen3ChunkingMixin:
         (チャンク毎にフォーマットすると境界の文節が分断されるため)
 
         戻り値: (結合テキスト, 検出言語コード, 失敗チャンク数, 反復検出チャンク数,
-        アライメントアイテムのリスト[config.include_timestamps=False時は空リスト])
+        アライメントアイテムのリスト[config.include_timestamps=False時は空リスト],
+        文字起こしがほぼ空だった区間(開始秒, 終了秒)のリスト)
         チャンクが失敗した場合は結果テキストに [チャンクN失敗] プレースホルダを
         挿入し、ユーザーが欠落に気づけるようにする。
 
-        反復ループの是正(tc-ops #547是正、2026-09-27、真因未確定のまま無条件採用の
-        采決定による)は`_transcribe_chunk_with_fallback()`に委譲する。1回目・再試行
-        とも反復する場合、旧実装ではチャンク全体を[チャンクN反復検出のため破棄]に
-        置換していたが、これは反復開始位置より前の正常な発話まで失う欠点があった。
-        新実装は(c)反復開始位置以前の正常テキストを残して以降を切り詰める方式と、
-        (d)チャンクを無音区間で2分割して再文字起こしするフォールバックを組み合わせ、
-        正常チャンクの処理フロー・実行回数には影響を与えない。
+        反復ループの是正(tc-ops #547、#2355)は`_transcribe_chunk_with_fallback()`に
+        委譲する。正常チャンクの処理フロー・実行回数には影響を与えない。
         """
         import numpy as np
         from tqdm import tqdm
@@ -70,6 +67,7 @@ class Qwen3ChunkingMixin:
         failed_chunks = 0
         repeated_chunks = 0
         align_items_all: List[Any] = []
+        sparse_ranges: List[Tuple[float, float]] = []
 
         emit_progress(progress_callback, f"文字起こし開始(全{total_chunks}チャンク)", 0.0)
         for i in tqdm(range(total_chunks), desc="音声文字起こし(分割)"):
@@ -93,6 +91,9 @@ class Qwen3ChunkingMixin:
                 )
                 if was_repeated:
                     repeated_chunks += 1
+                # 反復で切り詰め・破棄したチャンクは、反復の警告で知らせる。
+                elif is_sparse_text(chunk_text, len(chunk) / sr):
+                    sparse_ranges.append((start_sample / sr, end_sample / sr))
 
                 if chunk_text:
                     raw_texts.append(chunk_text)
@@ -142,7 +143,9 @@ class Qwen3ChunkingMixin:
                 f"Long audio transcription completed with {repeated_chunks}/{total_chunks} chunks "
                 f"triggering repetition-loop detection"
             )
-        return text, detected_lang, failed_chunks, repeated_chunks, align_items_all
+        if sparse_ranges:
+            self.logger.warning(f"文字起こしがほぼ空の区間: {format_time_ranges(sparse_ranges)}")
+        return text, detected_lang, failed_chunks, repeated_chunks, align_items_all, sparse_ranges
 
     # 無音分割フォールバック(d)を試みる最小チャンク長。これ未満では
     # find_silence_boundary()の探索窓(片側SILENCE_SEARCH_RADIUS_SEC秒)を
@@ -173,23 +176,10 @@ class Qwen3ChunkingMixin:
         total_chunks: int,
         allow_split: bool = True,
     ) -> Tuple[str, bool, Optional[str]]:
-        """チャンク単体を文字起こしし、反復ループ検出時の是正(tc-ops #547是正、
-        2026-09-27、真因未確定のまま無条件採用の采決定による)を適用する。
+        """チャンク単体を文字起こしし、反復ループ検出時の是正を適用する。
 
-        1回目が反復していれば同一チャンクを1回だけ再試行する(既存の安全網、
-        bugfix 2026-08-03を踏襲)。再試行後も反復する場合、以下を順に試みる:
-
-        (d) 無音区間2分割フォールバック(新規、采指示): `allow_split=True`かつ
-            チャンク長が`_MIN_SPLIT_DURATION_SEC`以上の場合、チャンクを無音区間で
-            前半/後半に2分割し、それぞれを独立に(`allow_split=False`で再帰的に)
-            本メソッドへかける。正常チャンクの処理フローには影響しない
-            (反復検出チャンクに限定した処理のため)。
-        (c) 反復部分のみ除去(新規、采指示): (d)を適用できない場合(分割不可、
-            または`allow_split=False`の再帰呼び出し自体が反復)、反復が開始する
-            文字位置を`_detect_repetition()`で特定し、それ以前の正常テキストを
-            残して以降を切り詰める。開始位置が先頭(0)で残せるテキストが無い場合は、
-            旧実装と同じくチャンク全体を[チャンクN反復検出のため破棄]に置換する
-            (フォールバックの最終段。既存の全体破棄方式を維持)。
+        反復していれば `_recover_from_repetition()` に委譲する。正常なチャンクでは
+        transcribe() を1回だけ呼ぶ。
 
         戻り値: (採用テキスト, 反復検出の有無, 検出言語名[Qwen3-ASRの生の言語名、
         検出失敗時はNone])
@@ -201,31 +191,52 @@ class Qwen3ChunkingMixin:
             return "", False, None
         r = results[0]
         text = r.text.strip()
-        is_repeated, _ = self._detect_repetition(text) if text else (False, None)
+        is_repeated, position = self._detect_repetition(text) if text else (False, None)
         if not is_repeated:
             return text, False, r.language
 
+        recovered, recovered_lang = self._recover_from_repetition(
+            chunk_audio, sr, context, language, chunk_label, total_chunks,
+            text=text, position=position, detected_lang=r.language, allow_split=allow_split,
+        )
+        return recovered, True, recovered_lang
+
+    def _recover_from_repetition(
+        self,
+        chunk_audio: "np.ndarray",
+        sr: int,
+        context: str,
+        language: Optional[str],
+        chunk_label: str,
+        total_chunks: int,
+        text: str,
+        position: Optional[int],
+        detected_lang: Optional[str],
+        allow_split: bool = True,
+    ) -> Tuple[str, Optional[str]]:
+        """反復した出力(text、反復開始位置 position)の是正(tc-ops #547、#2355)。
+
+        同じ条件での再試行はしない。生成は決定論的(do_sample=false)で、本番ログの
+        再試行29回は1回も成功していない(tc-ops #2355)。以下を順に試みる:
+
+        (d) 無音区間2分割: `allow_split=True`かつチャンク長が
+            `_MIN_SPLIT_DURATION_SEC`以上の場合、無音区間で前半/後半に2分割し、
+            それぞれを独立に(`allow_split=False`で)文字起こしする。
+        (c) 反復部分のみ除去: 分割できない場合や、分割後の半分がなお反復する場合、
+            反復開始位置より前の正常テキストを残して以降を切り詰める。残せる
+            テキストが無い場合は[チャンクN反復検出のため破棄]に置換する。
+
+        戻り値: (採用テキスト, 検出言語名)
+        """
         self.logger.warning(
-            f"Chunk {chunk_label}/{total_chunks}: repetition loop detected "
-            f"({len(text)} chars), retrying once"
+            f"Chunk {chunk_label}/{total_chunks}: repetition loop detected ({len(text)} chars)"
         )
-        retry_results = self._model.transcribe(
-            audio=(chunk_audio, sr), context=context, language=language, return_time_stamps=False,
-        )
-        retry_text = retry_results[0].text.strip() if retry_results else ""
-        retry_is_repeated, retry_pos = (
-            self._detect_repetition(retry_text) if retry_text else (False, None)
-        )
-        if retry_text and not retry_is_repeated:
-            self.logger.info(f"Chunk {chunk_label}/{total_chunks}: retry succeeded")
-            return retry_text, True, retry_results[0].language
 
         # (d) 無音区間2分割フォールバック
         min_split_samples = int(self._MIN_SPLIT_DURATION_SEC * sr)
         if allow_split and len(chunk_audio) >= min_split_samples:
             self.logger.warning(
-                f"Chunk {chunk_label}/{total_chunks}: retry still repetitive, "
-                f"attempting silence-split fallback"
+                f"Chunk {chunk_label}/{total_chunks}: attempting silence-split fallback"
             )
             left_audio, right_audio = self._split_audio_at_silence(chunk_audio, sr)
             left_text, _, left_lang = self._transcribe_chunk_with_fallback(
@@ -235,21 +246,19 @@ class Qwen3ChunkingMixin:
                 right_audio, sr, "", language, f"{chunk_label}後半", total_chunks, allow_split=False,
             )
             combined = " ".join(t for t in (left_text, right_text) if t)
-            return combined, True, (left_lang or right_lang)
+            return combined, (left_lang or right_lang)
 
         # (c) 反復部分のみ除去(分割不可、または分割後の半分自体が反復した場合の最終段)
-        source_text = retry_text or text
-        is_rep, pos = self._detect_repetition(source_text)
-        if is_rep and pos:
-            salvaged = source_text[:pos].strip()
+        if position:
+            salvaged = text[:position].strip()
             self.logger.warning(
-                f"Chunk {chunk_label}/{total_chunks}: retry still repetitive, "
+                f"Chunk {chunk_label}/{total_chunks}: "
                 f"truncating at repetition start (kept {len(salvaged)} chars)"
             )
-            return salvaged, True, (retry_results[0].language if retry_text else r.language)
+            return salvaged, detected_lang
 
         self.logger.warning(
-            f"Chunk {chunk_label}/{total_chunks}: retry still repetitive, "
+            f"Chunk {chunk_label}/{total_chunks}: "
             f"no salvageable prefix, discarding chunk"
         )
-        return f"\n[チャンク{chunk_label}反復検出のため破棄]\n", True, None
+        return f"\n[チャンク{chunk_label}反復検出のため破棄]\n", None

@@ -18,6 +18,8 @@ from core.qwen3_chunking import Qwen3ChunkingMixin
 from core.qwen3_text import (
     core_char_count,
     detect_repetition,
+    format_time_ranges,
+    is_sparse_text,
     format_text_with_breaks,
     language_name_to_code,
     match_fragments_to_alignment,
@@ -200,13 +202,14 @@ class Qwen3ASREngine(Qwen3ChunkingMixin, TranscriptionEngine):
             failed_chunks = 0
             repeated_chunks = 0
             align_items: List[Any] = []
+            sparse_ranges: List[Tuple[float, float]] = []
             if duration > self.CHUNK_THRESHOLD_SEC:
                 # 長音声: 分割して処理
                 self.logger.info(
                     f"Audio is {duration:.0f}s (>{self.CHUNK_THRESHOLD_SEC}s), "
                     f"splitting into chunks for stable processing"
                 )
-                text, detected_language, failed_chunks, repeated_chunks, align_items = self._transcribe_long_audio(
+                text, detected_language, failed_chunks, repeated_chunks, align_items, sparse_ranges = self._transcribe_long_audio(
                     audio_path, duration, language, self.config.context,
                     progress_callback=kwargs.get("progress_callback"),
                 )
@@ -225,10 +228,23 @@ class Qwen3ASREngine(Qwen3ChunkingMixin, TranscriptionEngine):
                     r.language or self.config.language
                 )
                 raw_text = r.text.strip()
+                is_repeated, position = self._detect_repetition(raw_text) if raw_text else (False, None)
+                if is_repeated:
+                    import librosa
+
+                    audio, sr = librosa.load(str(audio_path), sr=16000, mono=True)
+                    raw_text, _ = self._recover_from_repetition(
+                        audio, sr, self.config.context, language, "1", 1,
+                        text=raw_text, position=position, detected_lang=r.language,
+                    )
+                    repeated_chunks = 1
+                elif is_sparse_text(raw_text, duration):
+                    sparse_ranges = [(0.0, duration)]
+                    self.logger.warning(f"文字起こしがほぼ空の区間: {format_time_ranges(sparse_ranges)}")
                 # 文節改行フォーマットを適用
                 text = self._format_text_with_breaks(raw_text)
 
-                if self.config.include_timestamps:
+                if self.config.include_timestamps and not raw_text.startswith("\n[チャンク"):
                     align_items = self._align_chunk(str(audio_path), raw_text, language, offset_sec=0.0)
 
             processing_time = self.perf_logger.end_timing(f"transcribe_{Path(audio_path).name}")
@@ -266,6 +282,7 @@ class Qwen3ASREngine(Qwen3ChunkingMixin, TranscriptionEngine):
                     "chunked": duration > self.CHUNK_THRESHOLD_SEC,
                     "failed_chunks": failed_chunks,
                     "repeated_chunks": repeated_chunks,
+                    "sparse_ranges": sparse_ranges,
                     "timestamps_included": timestamps_included,
                 },
             )

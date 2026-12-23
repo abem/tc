@@ -17,7 +17,7 @@ from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload, MediaFi
 
 from handlers.gdrive_auth import get_drive_service
 from core.logging import get_logger
-from core.utils import one_line
+from core.utils import extract_gdrive_file_id, one_line
 
 logger = get_logger(__name__)
 
@@ -353,12 +353,21 @@ class GDriveClient(StorageBackend):
 
     def download(self, file_id_or_url: str) -> Path:
         """Download from URL or file ID (StorageBackend interface)."""
-        m = re.search(r'/file/d/([a-zA-Z0-9_-]+)', file_id_or_url)
-        file_id = m.group(1) if m else file_id_or_url
+        source = file_id_or_url.strip()
+        file_id = extract_gdrive_file_id(source) if "://" in source else source
+        if not file_id:
+            raise ValueError(
+                f"Google Drive のファイルの URL ではありません(フォルダの URL などは使えません): {one_line(source)}"
+            )
 
         with tempfile.NamedTemporaryFile(delete=False, suffix='.mp3') as tmp:
-            self.download_file(file_id, tmp.name)
-            return Path(tmp.name)
+            path = Path(tmp.name)
+        try:
+            self.download_file(file_id, str(path))
+        except BaseException:
+            path.unlink(missing_ok=True)  # 失敗・中断で空や書きかけの一時ファイルを残さない
+            raise
+        return path
 
     def upload(self, file_path: Path, parent_id: Optional[str] = None) -> Optional[str]:
         """Upload file (StorageBackend interface)."""

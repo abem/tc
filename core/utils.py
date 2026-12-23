@@ -8,20 +8,19 @@ from pathlib import Path
 from typing import Dict, Optional
 
 # URL Patterns
+_YOUTUBE_HOST = r'(?:https?://)?(?:(?:www|m|music)\.)?youtube\.com/'
 YOUTUBE_URL_PATTERNS = [
-    r'(?:https?://)?(?:www\.)?youtube\.com/watch\?v=[\w-]+',
-    r'(?:https?://)?(?:www\.)?youtube\.com/embed/[\w-]+',
+    _YOUTUBE_HOST + r'watch\?(?:[^\s#]*&)?v=[\w-]+',
+    _YOUTUBE_HOST + r'(?:embed|v|shorts|live)/[\w-]+',
     r'(?:https?://)?youtu\.be/[\w-]+',
-    r'(?:https?://)?(?:www\.)?youtube\.com/v/[\w-]+',
-    r'(?:https?://)?(?:www\.)?youtube\.com/shorts/[\w-]+',
 ]
 
 GDRIVE_URL_PATTERN = re.compile(r"^https://drive\.google\.com/")
-GDRIVE_FILE_ID_PATTERN = re.compile(r"/file/d/([a-zA-Z0-9_-]+)")
+GDRIVE_FILE_ID_PATTERN = re.compile(r"/file/(?:u/\d+/)?d/([a-zA-Z0-9_-]+)")
 GDRIVE_OPEN_ID_PATTERN = re.compile(r"[?&]id=([a-zA-Z0-9_-]+)")
 
 TWITTER_URL_PATTERNS = [
-    r'(?:https?://)?(?:www\.)?(?:twitter\.com|x\.com)/\w+/status/\d+',
+    r'(?:https?://)?(?:(?:www|mobile)\.)?(?:twitter\.com|x\.com)/\w+/status/\d+',
 ]
 
 
@@ -59,12 +58,13 @@ def extract_gdrive_file_id(source: str) -> Optional[str]:
 
 def detect_input_type(source: str) -> Dict[str, str]:
     """Detect whether source is YouTube URL, X(Twitter) URL, Google Drive URL, or local file."""
-    if is_youtube_url(source):
-        return {"type": "youtube", "source": source}
-    if is_twitter_url(source):
-        return {"type": "twitter", "source": source}
-    if is_google_drive_url(source):
-        return {"type": "gdrive", "source": source}
+    url = source.strip()  # 貼り付けで前後に付いた空白・改行。ローカルのファイル名の空白は変えない
+    if is_youtube_url(url):
+        return {"type": "youtube", "source": url}
+    if is_twitter_url(url):
+        return {"type": "twitter", "source": url}
+    if is_google_drive_url(url):
+        return {"type": "gdrive", "source": url}
     if Path(source).exists():
         return {"type": "local", "source": source}
     return {"type": "unknown", "source": source}

@@ -11,6 +11,7 @@ from typing import List, Optional, Sequence, Tuple
 
 __all__ = [
     "core_char_count",
+    "strip_placeholders",
     "match_fragments_to_alignment",
     "detect_repetition",
     "is_sparse_text",
@@ -18,6 +19,15 @@ __all__ = [
     "format_text_with_breaks",
     "language_name_to_code",
 ]
+
+
+# 失敗・反復で本文を置き換えた目印(core.qwen3_chunking が挿入する)。発話ではない。
+_PLACEHOLDER = re.compile(r"\[チャンク\d+(?:前半|後半)?(?:失敗|反復検出のため破棄)\]")
+
+
+def strip_placeholders(text: str) -> str:
+    """[チャンクN失敗] 等の目印を除き、発話の文字起こしだけを返す。"""
+    return _PLACEHOLDER.sub("", text)
 
 
 def core_char_count(text: str) -> int:
@@ -51,7 +61,8 @@ def match_fragments_to_alignment(fragments, align_items):
     idx = 0
     n = len(align_items)
     for frag in fragments:
-        target = core_char_count(frag)
+        # 目印は発話ではないため、アイテムを消費しない。
+        target = core_char_count(strip_placeholders(frag))
         if target == 0 or idx >= n:
             prev_end = results[-1][1] if results else 0.0
             results.append((prev_end, prev_end))
@@ -70,8 +81,10 @@ def match_fragments_to_alignment(fragments, align_items):
 _FRAGMENT_BOUNDARY = r'(?<=[。、！？!?])'
 # 上に加え、空白が続く半角の . , でも区切る(「3.5」「1,000」は区切らない)。
 _FRAGMENT_BOUNDARY_WITH_HALF_WIDTH = _FRAGMENT_BOUNDARY + r'|(?<=[.,])(?=\s)'
-# 半角の . , での区切りを使う場合に反復とみなす最小の文字数。英語の自然な言い直しや
-# 相づち("yeah, yeah, yeah," 等)を反復ループと誤認しないための下限。
+# 反復とみなす最小の合計文字数。「はい、はい、はい、」や "yeah, yeah, yeah," のような自然な
+# 繰り返しを反復ループと誤認すると、以降の正常な発話まで失われるため、下限を設ける。
+# 実際のループは数百文字以上続く。英語は1語が長いため、半角の区切りでは下限を上げる。
+_MIN_LOOP_CHARS = 40
 _MIN_HALF_WIDTH_LOOP_CHARS = 60
 
 
@@ -90,20 +103,26 @@ def _split_fragments(text: str, boundary: str) -> List[Tuple[int, str]]:
 def _find_repetition(
     fragments: List[Tuple[int, str]], max_cycle: int, min_repeats: int, min_chars: int
 ) -> Optional[int]:
-    """同一の断片列が min_repeats 回以上、合計 min_chars 文字以上続く最初の位置を返す。"""
+    """同一の断片列が min_repeats 回以上、合計 min_chars 文字以上続く最も前の位置を返す。
+
+    短い周期を優先して返すと、それより前にある長い周期のループが切り詰め後も残るため、
+    全周期を調べて最小の位置を採る。
+    """
     texts = [fragment for _, fragment in fragments]
     n = len(texts)
+    first = n
     for cycle in range(1, max_cycle + 1):
         if n < cycle * min_repeats:
             break
-        for i in range(0, n - cycle * min_repeats + 1):
+        for i in range(0, min(first, n - cycle * min_repeats + 1)):
             unit = texts[i:i + cycle]
             repeats = 1
             while texts[i + repeats * cycle:i + (repeats + 1) * cycle] == unit:
                 repeats += 1
             if repeats >= min_repeats and repeats * sum(map(len, unit)) >= min_chars:
-                return fragments[i][0]
-    return None
+                first = i
+                break
+    return fragments[first][0] if first < n else None
 
 
 def detect_repetition(text: str, max_cycle: int = 40, min_repeats: int = 3) -> Tuple[bool, Optional[int]]:
@@ -116,21 +135,22 @@ def detect_repetition(text: str, max_cycle: int = 40, min_repeats: int = 3) -> T
     (`(.+)\\1{2,}`)はバックトラック爆発のリスクがあるため使わず、
     文節リストに対する固定長スライド窓比較で実装する。
 
-    まず全角句読点と !? で区切って調べ、見つからなければ半角の . , でも区切って調べる
-    (英文の反復ループ対策、tc-ops #2355)。後者は文字数の下限を設ける。
+    全角句読点と !? での区切りと、半角の . , も加えた区切り(英文の反復ループ対策、
+    tc-ops #2355)の両方で調べ、前にある方の位置を返す。
 
     戻り値: (反復を検出したか, 反復が開始する文字インデックス[検出時のみ、
     テキスト先頭からの文字オフセット。未検出時はNone])。呼び出し元は
     `text[:pos]`で反復開始前の正常テキストのみを残せる。
     """
+    positions = []
     for boundary, min_chars in (
-        (_FRAGMENT_BOUNDARY, 0),
+        (_FRAGMENT_BOUNDARY, _MIN_LOOP_CHARS),
         (_FRAGMENT_BOUNDARY_WITH_HALF_WIDTH, _MIN_HALF_WIDTH_LOOP_CHARS),
     ):
         position = _find_repetition(_split_fragments(text, boundary), max_cycle, min_repeats, min_chars)
         if position is not None:
-            return True, position
-    return False, None
+            positions.append(position)
+    return (True, min(positions)) if positions else (False, None)
 
 
 # ほぼ空とみなす基準。日本語の会話は 1 分あたり 150〜300 文字程度のため、6 文字/分を下回る
@@ -143,7 +163,7 @@ def is_sparse_text(text: str, duration_sec: float) -> bool:
     """音声の長さに対して文字起こしがほぼ空か(tc-ops #2355)。"""
     if duration_sec < _SPARSE_MIN_DURATION_SEC:
         return False
-    return core_char_count(text) < duration_sec * _SPARSE_CHARS_PER_SEC
+    return core_char_count(strip_placeholders(text)) < duration_sec * _SPARSE_CHARS_PER_SEC
 
 
 def format_time_ranges(ranges: Sequence[Tuple[float, float]]) -> str:

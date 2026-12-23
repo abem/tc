@@ -57,7 +57,7 @@ class TestHalfWidthPunctuation:
 
     def test_position_is_not_shifted_by_blank_fragments(self):
         prefix = "普通の発話。 "
-        text = prefix + "。 " + "同じ文です。" * 5
+        text = prefix + "。 " + "同じ文です。" * 10
         _, position = detect_repetition(text)
         assert text[position:].startswith("同じ文です。")
 

@@ -13,7 +13,7 @@ from typing import Any, Callable, List, Optional, Tuple, TYPE_CHECKING
 
 from core.nemotron_engine import find_silence_boundary
 from core.progress import emit_progress
-from core.qwen3_text import format_time_ranges, is_sparse_text
+from core.qwen3_text import format_time_ranges, is_sparse_text, strip_placeholders
 
 if TYPE_CHECKING:
     import numpy as np
@@ -88,19 +88,17 @@ class Qwen3ChunkingMixin:
             try:
                 chunk_text, was_repeated, detected_lang_name = self._transcribe_chunk_with_fallback(
                     chunk, sr, chunk_context, language, chunk_label=str(i + 1), total_chunks=total_chunks,
+                    offset_sec=start_sample / sr, sparse_ranges=sparse_ranges,
                 )
                 if was_repeated:
                     repeated_chunks += 1
-                # 反復で切り詰め・破棄したチャンクは、反復の警告で知らせる。
-                elif is_sparse_text(chunk_text, len(chunk) / sr):
-                    sparse_ranges.append((start_sample / sr, end_sample / sr))
 
                 if chunk_text:
                     raw_texts.append(chunk_text)
-                    if self.config.include_timestamps and not chunk_text.startswith("\n[チャンク"):
+                    if self.config.include_timestamps:
                         offset_sec = start_sample / sr
                         align_items_all.extend(
-                            self._align_chunk((chunk, sr), chunk_text, language, offset_sec)
+                            self._align_chunk((chunk, sr), strip_placeholders(chunk_text), language, offset_sec)
                         )
                 # 最初のチャンクの検出言語を使う
                 if i == 0 and detected_lang_name:
@@ -175,11 +173,14 @@ class Qwen3ChunkingMixin:
         chunk_label: str,
         total_chunks: int,
         allow_split: bool = True,
+        offset_sec: float = 0.0,
+        sparse_ranges: Optional[List[Tuple[float, float]]] = None,
     ) -> Tuple[str, bool, Optional[str]]:
         """チャンク単体を文字起こしし、反復ループ検出時の是正を適用する。
 
         反復していれば `_recover_from_repetition()` に委譲する。正常なチャンクでは
-        transcribe() を1回だけ呼ぶ。
+        transcribe() を1回だけ呼ぶ。ほぼ空だった区間は、音声全体での時刻
+        (offset_sec を加えたもの)で sparse_ranges に追記する。
 
         戻り値: (採用テキスト, 反復検出の有無, 検出言語名[Qwen3-ASRの生の言語名、
         検出失敗時はNone])
@@ -188,18 +189,28 @@ class Qwen3ChunkingMixin:
             audio=(chunk_audio, sr), context=context, language=language, return_time_stamps=False,
         )
         if not results:
+            self._note_if_sparse("", chunk_audio, sr, offset_sec, sparse_ranges)
             return "", False, None
         r = results[0]
         text = r.text.strip()
         is_repeated, position = self._detect_repetition(text) if text else (False, None)
         if not is_repeated:
+            self._note_if_sparse(text, chunk_audio, sr, offset_sec, sparse_ranges)
             return text, False, r.language
 
         recovered, recovered_lang = self._recover_from_repetition(
             chunk_audio, sr, context, language, chunk_label, total_chunks,
             text=text, position=position, detected_lang=r.language, allow_split=allow_split,
+            offset_sec=offset_sec, sparse_ranges=sparse_ranges,
         )
         return recovered, True, recovered_lang
+
+    @staticmethod
+    def _note_if_sparse(text, chunk_audio, sr, offset_sec, sparse_ranges) -> None:
+        """文字起こしがほぼ空なら、その区間(開始秒, 終了秒)を sparse_ranges に追記する。"""
+        duration_sec = len(chunk_audio) / sr
+        if sparse_ranges is not None and is_sparse_text(text, duration_sec):
+            sparse_ranges.append((offset_sec, offset_sec + duration_sec))
 
     def _recover_from_repetition(
         self,
@@ -213,6 +224,8 @@ class Qwen3ChunkingMixin:
         position: Optional[int],
         detected_lang: Optional[str],
         allow_split: bool = True,
+        offset_sec: float = 0.0,
+        sparse_ranges: Optional[List[Tuple[float, float]]] = None,
     ) -> Tuple[str, Optional[str]]:
         """反復した出力(text、反復開始位置 position)の是正(tc-ops #547、#2355)。
 
@@ -223,6 +236,7 @@ class Qwen3ChunkingMixin:
             `_MIN_SPLIT_DURATION_SEC`以上の場合、無音区間で前半/後半に2分割し、
             それぞれを独立に(`allow_split=False`で)文字起こしする。
         (c) 反復部分のみ除去: 分割できない場合や、分割後の半分がなお反復する場合、
+            分割しての処理が失敗した場合(GPUメモリ不足等)、
             反復開始位置より前の正常テキストを残して以降を切り詰める。残せる
             テキストが無い場合は[チャンクN反復検出のため破棄]に置換する。
 
@@ -238,27 +252,46 @@ class Qwen3ChunkingMixin:
             self.logger.warning(
                 f"Chunk {chunk_label}/{total_chunks}: attempting silence-split fallback"
             )
-            left_audio, right_audio = self._split_audio_at_silence(chunk_audio, sr)
-            left_text, _, left_lang = self._transcribe_chunk_with_fallback(
-                left_audio, sr, context, language, f"{chunk_label}前半", total_chunks, allow_split=False,
-            )
-            right_text, _, right_lang = self._transcribe_chunk_with_fallback(
-                right_audio, sr, "", language, f"{chunk_label}後半", total_chunks, allow_split=False,
-            )
-            combined = " ".join(t for t in (left_text, right_text) if t)
-            return combined, (left_lang or right_lang)
+            noted = len(sparse_ranges) if sparse_ranges is not None else 0
+            try:
+                left_audio, right_audio = self._split_audio_at_silence(chunk_audio, sr)
+                left_text, _, left_lang = self._transcribe_chunk_with_fallback(
+                    left_audio, sr, context, language, f"{chunk_label}前半", total_chunks, allow_split=False,
+                    offset_sec=offset_sec, sparse_ranges=sparse_ranges,
+                )
+                right_text, _, right_lang = self._transcribe_chunk_with_fallback(
+                    right_audio, sr, "", language, f"{chunk_label}後半", total_chunks, allow_split=False,
+                    offset_sec=offset_sec + len(left_audio) / sr, sparse_ranges=sparse_ranges,
+                )
+            except Exception as e:
+                # 分割しての処理に失敗しても、反復開始前の正常な発話は残す。
+                self.logger.warning(f"Chunk {chunk_label}/{total_chunks}: silence-split fallback failed: {e}")
+                if sparse_ranges is not None:
+                    del sparse_ranges[noted:]
+            else:
+                combined = " ".join(t for t in (left_text, right_text) if t)
+                # 半分が短くて個別には判定できないときは、全体で判定する。
+                if sparse_ranges is not None and len(sparse_ranges) == noted:
+                    self._note_if_sparse(combined, chunk_audio, sr, offset_sec, sparse_ranges)
+                return combined, (left_lang or right_lang)
 
-        # (c) 反復部分のみ除去(分割不可、または分割後の半分自体が反復した場合の最終段)
-        if position:
-            salvaged = text[:position].strip()
+        # (c) 反復部分のみ除去
+        kept = self._truncate_at_repetition(text, position, chunk_label, total_chunks)
+        self._note_if_sparse(kept, chunk_audio, sr, offset_sec, sparse_ranges)
+        return kept, detected_lang
+
+    def _truncate_at_repetition(
+        self, text: str, position: Optional[int], chunk_label: str, total_chunks: int
+    ) -> str:
+        """反復開始位置より前の正常テキストを返す。残せるものが無ければ目印に置き換える。"""
+        kept = text[:position].strip() if position else ""
+        if kept:
             self.logger.warning(
                 f"Chunk {chunk_label}/{total_chunks}: "
-                f"truncating at repetition start (kept {len(salvaged)} chars)"
+                f"truncating at repetition start (kept {len(kept)} chars)"
             )
-            return salvaged, detected_lang
-
+            return kept
         self.logger.warning(
-            f"Chunk {chunk_label}/{total_chunks}: "
-            f"no salvageable prefix, discarding chunk"
+            f"Chunk {chunk_label}/{total_chunks}: no salvageable prefix, discarding chunk"
         )
-        return f"\n[チャンク{chunk_label}反復検出のため破棄]\n", None
+        return f"\n[チャンク{chunk_label}反復検出のため破棄]\n"

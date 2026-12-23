@@ -180,7 +180,7 @@ class TranscribeLoader:
         # 反復ループ検出があれば警告表示
         repeated = (result.metadata or {}).get("repeated_chunks", 0)
         if repeated:
-            console.print(f"⚠️  警告: {repeated}個のチャンクで反復ループを検出しました(分割しても解消しなかった部分は、削除または[チャンクN反復検出のため破棄]に置き換えています)")
+            console.print(f"⚠️  警告: {repeated}個のチャンクで反復ループを検出しました(回復できなかった部分は、削除または[チャンクN反復検出のため破棄]に置き換えています)")
 
         # 無音か取りこぼしかは判別できないため、確認を促す(tc-ops #2355)
         sparse_ranges = (result.metadata or {}).get("sparse_ranges")
